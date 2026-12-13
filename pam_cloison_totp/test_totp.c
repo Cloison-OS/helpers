@@ -1,0 +1,77 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Vecteurs de la RFC 6238 (annexe B) pour SHA-256 et SHA-512, base32,
+ * fenêtre et anti-rejeu.
+ */
+#include <inttypes.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "totp.h"
+
+static int failures;
+
+#define CHECK(cond, ...) do {						\
+	if (!(cond)) { failures++; printf("ÉCHEC : " __VA_ARGS__); printf("\n"); } \
+} while (0)
+
+int
+main(void)
+{
+	static const struct { time_t t; uint32_t sha256, sha512; } v[] = {
+		{ 59,          46119246, 90693936 },
+		{ 1111111109,  68084774, 25091201 },
+		{ 1111111111,  67062674, 99943326 },
+		{ 1234567890,  91819424, 93441116 },
+		{ 2000000000,  90698825, 38618901 },
+		{ 20000000000, 77737706, 47863826 },
+	};
+	const char *k256 = "12345678901234567890123456789012";
+	const char *k512 = "1234567890123456789012345678901234567890"
+	    "123456789012345678901234";
+	struct totp_seed s;
+	struct totp_state st;
+	uint8_t buf[64];
+	char b32[TOTP_B32_MAX], in[16];
+	size_t i, n;
+	uint32_t code;
+	uint64_t m;
+
+	for (i = 0; i < sizeof(v) / sizeof(v[0]); i++) {
+		hotp(TOTP_SHA256, (const uint8_t *)k256, 32, (uint64_t)v[i].t / 30,
+		    8, &code);
+		CHECK(code == v[i].sha256, "SHA256 T=%jd : %08" PRIu32,
+		    (intmax_t)v[i].t, code);
+		hotp(TOTP_SHA512, (const uint8_t *)k512, 64, (uint64_t)v[i].t / 30,
+		    8, &code);
+		CHECK(code == v[i].sha512, "SHA512 T=%jd : %08" PRIu32,
+		    (intmax_t)v[i].t, code);
+	}
+
+	/* Base32 : vecteurs RFC 4648 et aller-retour. */
+	b32_encode((const uint8_t *)"foobar", 6, b32, sizeof(b32));
+	CHECK(strcmp(b32, "MZXW6YTBOI") == 0, "base32 foobar : %s", b32);
+	CHECK(b32_decode("mzxw 6ytb oi======", buf, sizeof(buf), &n) == 0 &&
+	    n == 6 && memcmp(buf, "foobar", 6) == 0, "base32 décodage");
+	CHECK(b32_decode("MZXW1", buf, sizeof(buf), &n) != 0, "base32 invalide accepté");
+
+	/* Fenêtre, anti-rejeu, format. */
+	memset(&s, 0, sizeof(s));
+	memset(&st, 0, sizeof(st));
+	s.alg = TOTP_SHA256; s.digits = 8; s.period = 30; s.keylen = 32;
+	memcpy(s.key, k256, 32);
+	CHECK(totp_verify(&s, &st, "46119246", 59, 1, &m) && m == 1, "fenêtre courante");
+	CHECK(totp_verify(&s, &st, "46119246", 89, 1, &m), "fenêtre -1");
+	CHECK(!totp_verify(&s, &st, "46119246", 119, 1, &m), "hors fenêtre accepté");
+	st.last = 1;
+	CHECK(!totp_verify(&s, &st, "46119246", 59, 1, &m), "rejeu accepté");
+	st.last = 0;
+	CHECK(!totp_verify(&s, &st, "4611924", 59, 1, &m), "longueur courte acceptée");
+	CHECK(!totp_verify(&s, &st, "4611924a", 59, 1, &m), "caractère non numérique accepté");
+	snprintf(in, sizeof(in), "%08u", 46119247u);
+	CHECK(!totp_verify(&s, &st, in, 59, 1, &m), "mauvais code accepté");
+
+	printf("%s (%d échec(s))\n", failures ? "ÉCHEC" : "OK", failures);
+	return (failures != 0);
+}

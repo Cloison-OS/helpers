@@ -1,0 +1,5 @@
+# Binaires compilés (builder FreeBSD)
+*.so
+*.o
+pam_cloison_totp/cloison-totp
+pam_cloison_totp/test_totp
