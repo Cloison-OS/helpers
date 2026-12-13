@@ -215,8 +215,12 @@ open_private(const char *path)
 		errno = EPERM;
 		return (NULL);
 	}
-	if ((fp = fdopen(fd, "r")) == NULL)
+	if ((fp = fdopen(fd, "r")) == NULL) {
+		int e = errno;	/* close() ne doit pas masquer la cause */
+
 		close(fd);
+		errno = e;
+	}
 	return (fp);
 }
 
