@@ -23,10 +23,20 @@ jobs:
         with:
           persist-credentials: false
 
-      # Même version que l'image CloisonOS ; compilateur et OpenSSL de la base.
-      - uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
+      - name: KVM et QEMU
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 qemu-utils xorriso >/dev/null
+
+      # Image officielle FreeBSD, empreinte SHA-512 inscrite dans ci/freebsd-vm.sh.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          release: "15.2"
-          usesh: true
-          copyback: false
-          run: sh ci/check.sh
+          path: ~/.cache/freebsd-vm
+          key: freebsd-vm-${{ hashFiles('ci/freebsd-vm.sh') }}
+
+      - name: Contrôles dans FreeBSD 15.2
+        run: sh ci/freebsd-vm.sh
