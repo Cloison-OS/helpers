@@ -1,15 +1,19 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * cloison-totp : enrôlement TOTP d'un compte local (ADR-0018, ADR-0026, ADR-0027).
+ * cloison-totp : enrôlement TOTP d'un compte local et codes de secours
+ * (ADR-0018, ADR-0026, ADR-0029).
  *
  *   cloison-totp enroll [-a sha256|sha512] [-d 6|8] <utilisateur>
+ *   cloison-totp recovery <utilisateur>   nouveau jeu de codes de secours
  *   cloison-totp status <utilisateur>
  *   cloison-totp unlock <utilisateur>
  *   cloison-totp remove <utilisateur>
  *
  * La graine est générée ici (arc4random), affichée une seule fois, puis
- * activée seulement après saisie d'un premier code valide.
+ * activée seulement après saisie d'un premier code valide. Les codes de
+ * secours sont générés à l'activation, affichés une seule fois, et seule leur
+ * empreinte Argon2id est conservée.
  */
 #include <sys/stat.h>
 
@@ -32,7 +36,7 @@ usage(void)
 {
 	fprintf(stderr,
 	    "usage: cloison-totp enroll [-a sha256|sha512] [-d 6|8] utilisateur\n"
-	    "       cloison-totp status|unlock|remove utilisateur\n");
+	    "       cloison-totp recovery|status|unlock|remove utilisateur\n");
 	exit(2);
 }
 
@@ -48,6 +52,31 @@ path_of(char *buf, size_t sz, const char *user, const char *suffix)
 {
 	if (snprintf(buf, sz, "%s/%s%s", dir, user, suffix) >= (int)sz)
 		errx(1, "chemin trop long");
+}
+
+/* Génère, enregistre (empreintes) puis affiche un jeu de codes de secours. */
+static void
+new_recovery_codes(const char *user)
+{
+	char codes[RECOVERY_COUNT][RECOVERY_LEN + 1];
+	char shown[RECOVERY_COUNT][RECOVERY_SHOWN];
+	size_t i;
+
+	for (i = 0; i < RECOVERY_COUNT; i++)
+		recovery_generate(codes[i], shown[i]);
+	if (recovery_save(dir, user, codes, RECOVERY_COUNT) != 0) {
+		explicit_bzero(codes, sizeof(codes));
+		explicit_bzero(shown, sizeof(shown));
+		errx(1, "enregistrement des codes de secours");
+	}
+	explicit_bzero(codes, sizeof(codes));
+	printf("Codes de secours de %s, à usage unique, affichés une seule fois.\n"
+	    "À conserver hors ligne (coffre, gestionnaire de mots de passe) ;\n"
+	    "chacun remplace le code TOTP, jamais le mot de passe :\n\n", user);
+	for (i = 0; i < RECOVERY_COUNT; i++)
+		printf("  %2zu.  %s\n", i + 1, shown[i]);
+	printf("\nTout jeu précédent est invalidé.\n");
+	explicit_bzero(shown, sizeof(shown));
 }
 
 static int
@@ -120,7 +149,8 @@ cmd_enroll(int argc, char *argv[])
 			    totp_state_save(dir, user, &st) != 0)
 				err(1, "activation");
 			explicit_bzero(&seed, sizeof(seed));
-			printf("TOTP activé pour %s.\n", user);
+			printf("TOTP activé pour %s.\n\n", user);
+			new_recovery_codes(user);
 			return (0);
 		}
 		printf("Code invalide.\n");
@@ -131,19 +161,38 @@ cmd_enroll(int argc, char *argv[])
 }
 
 static int
+cmd_recovery(const char *user)
+{
+	struct totp_seed seed;
+
+	check_user(user);
+	if (totp_seed_load(dir, user, &seed) != 0)
+		errx(1, "%s : aucun TOTP actif, enrôler d'abord", user);
+	explicit_bzero(&seed, sizeof(seed));
+	new_recovery_codes(user);
+	return (0);
+}
+
+static int
 cmd_status(const char *user)
 {
 	struct totp_seed seed;
 	struct totp_state st;
+	int n;
 
 	check_user(user);
+	n = recovery_count(dir, user);
 	if (totp_seed_load(dir, user, &seed) != 0) {
-		printf("%s : aucun TOTP actif\n", user);
+		printf("%s : aucun TOTP actif", user);
+		if (n >= 0)
+			printf(" ; %d code(s) de secours", n);
+		printf("\n");
 		return (1);
 	}
 	totp_state_load(dir, user, &st);
-	printf("%s : TOTP actif, %s, %u chiffres, %u s ; échecs consécutifs %u\n",
-	    user, totp_alg_name(seed.alg), seed.digits, seed.period, st.fails);
+	printf("%s : TOTP actif, %s, %u chiffres, %u s ; échecs consécutifs %u ; "
+	    "codes de secours restants %d\n", user, totp_alg_name(seed.alg),
+	    seed.digits, seed.period, st.fails, n < 0 ? 0 : n);
 	explicit_bzero(&seed, sizeof(seed));
 	return (0);
 }
@@ -168,7 +217,7 @@ static int
 cmd_remove(const char *user)
 {
 	char p[PATH_MAX];
-	const char *suffix[] = { "", ".state", ".pending" };
+	const char *suffix[] = { "", ".state", ".pending", ".recovery" };
 	size_t i;
 
 	check_user(user);
@@ -198,6 +247,8 @@ main(int argc, char *argv[])
 		return (cmd_enroll(argc, argv));
 	if (argc != 3)
 		usage();
+	if (strcmp(argv[1], "recovery") == 0)
+		return (cmd_recovery(argv[2]));
 	if (strcmp(argv[1], "status") == 0)
 		return (cmd_status(argv[2]));
 	if (strcmp(argv[1], "unlock") == 0)

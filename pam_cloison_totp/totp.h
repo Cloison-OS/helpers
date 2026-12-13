@@ -57,4 +57,29 @@ int	 totp_seed_save(const char *, const char *, const char *, const struct totp_
 int	 totp_state_load(const char *, const char *, struct totp_state *);
 int	 totp_state_save(const char *, const char *, const struct totp_state *);
 
+/*
+ * Codes de secours (ADR-0029 § 4) : usage unique, indépendants de l'heure.
+ * 16 lettres minuscules d'un alphabet de 17 lettres placées au même endroit en
+ * AZERTY, QWERTY et QWERTZ (environ 65 bits) ; affichés par groupes de 4.
+ * Stockés en empreinte Argon2id salée dans <dir>/<utilisateur>.recovery.
+ */
+#define RECOVERY_ALPHABET	"bcdefghjknprstuvx"
+#define RECOVERY_LEN		16
+#define RECOVERY_COUNT		10
+#define RECOVERY_SHOWN		(RECOVERY_LEN + RECOVERY_LEN / 4)	/* espaces + NUL */
+
+/* Normalise une saisie (espaces et casse ignorés) ; 0 si c'est un code bien formé. */
+int	 recovery_normalize(const char *, char [RECOVERY_LEN + 1]);
+/* Tire un code ; forme affichée « xxxx xxxx xxxx xxxx » dans le second tampon. */
+void	 recovery_generate(char [RECOVERY_LEN + 1], char [RECOVERY_SHOWN]);
+/* Argon2id (RFC 9106) ; 0 si succès. */
+int	 recovery_argon2id(const void *, size_t, const uint8_t *, size_t,
+	    uint32_t, uint32_t, uint32_t, uint8_t *, size_t);
+/* Remplace le jeu de codes (empreintes seulement). */
+int	 recovery_save(const char *, const char *, char [][RECOVERY_LEN + 1], size_t);
+/* Codes restants, ou -1 si aucun fichier valide. */
+int	 recovery_count(const char *, const char *);
+/* Consomme un code : 1 si accepté et retiré, 0 si inconnu, -1 en cas d'erreur. */
+int	 recovery_consume(const char *, const char *, const char *, int *);
+
 #endif

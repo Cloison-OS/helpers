@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Vecteurs de la RFC 6238 (annexe B) pour SHA-256 et SHA-512, base32,
- * fenêtre et anti-rejeu.
+ * fenêtre et anti-rejeu ; Argon2id et codes de secours.
  */
 #include <inttypes.h>
 #include <stdio.h>
@@ -71,6 +71,42 @@ main(void)
 	CHECK(!totp_verify(&s, &st, "4611924a", 59, 1, &m), "caractère non numérique accepté");
 	snprintf(in, sizeof(in), "%08u", 46119247u);
 	CHECK(!totp_verify(&s, &st, in, 59, 1, &m), "mauvais code accepté");
+
+	/* Argon2id (OpenSSL) : disponibilité, déterminisme, influence du sel. */
+	{
+		static const uint8_t s1[16] = { 1 }, s2[16] = { 2 };
+		uint8_t h1[32], h2[32], h3[32];
+
+		CHECK(recovery_argon2id("bcdefghjknprstuv", 16, s1, 16, 19456, 2, 1,
+		    h1, 32) == 0, "argon2id indisponible");
+		CHECK(recovery_argon2id("bcdefghjknprstuv", 16, s1, 16, 19456, 2, 1,
+		    h2, 32) == 0 && memcmp(h1, h2, 32) == 0, "argon2id non déterministe");
+		CHECK(recovery_argon2id("bcdefghjknprstuv", 16, s2, 16, 19456, 2, 1,
+		    h3, 32) == 0 && memcmp(h1, h3, 32) != 0, "argon2id ignore le sel");
+	}
+
+	/* Codes de secours : alphabet, groupes, normalisation. */
+	{
+		char code[RECOVERY_LEN + 1], shown[RECOVERY_SHOWN], nc[RECOVERY_LEN + 1];
+		int k, bad = 0;
+
+		for (k = 0; k < 200; k++) {
+			recovery_generate(code, shown);
+			if (strlen(code) != RECOVERY_LEN ||
+			    strspn(code, RECOVERY_ALPHABET) != RECOVERY_LEN ||
+			    strlen(shown) != RECOVERY_LEN + 3 || shown[4] != ' ' ||
+			    recovery_normalize(shown, nc) != 0 || strcmp(nc, code) != 0)
+				bad++;
+		}
+		CHECK(bad == 0, "génération des codes de secours (%d)", bad);
+		CHECK(recovery_normalize("KDRT bpvn SEFH cxju", nc) == 0 &&
+		    strcmp(nc, "kdrtbpvnsefhcxju") == 0, "casse ou espaces non ignorés");
+		CHECK(recovery_normalize("kdrtbpvnsefhcxj", nc) != 0, "code court accepté");
+		CHECK(recovery_normalize("kdrtbpvnsefhcxjuu", nc) != 0, "code long accepté");
+		CHECK(recovery_normalize("adrtbpvnsefhcxju", nc) != 0, "lettre exclue acceptée");
+		CHECK(recovery_normalize("kdrt-bpvn-sefh-cxju", nc) != 0, "tiret accepté");
+		CHECK(recovery_normalize("123456", nc) != 0, "code TOTP pris pour un code de secours");
+	}
 
 	printf("%s (%d échec(s))\n", failures ? "ÉCHEC" : "OK", failures);
 	return (failures != 0);

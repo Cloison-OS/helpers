@@ -1,6 +1,7 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  */
+#include <sys/file.h>
 #include <sys/stat.h>
 
 #include <ctype.h>
@@ -14,7 +15,10 @@
 #include <strings.h>
 #include <unistd.h>
 
+#include <openssl/core_names.h>
 #include <openssl/evp.h>
+#include <openssl/kdf.h>
+#include <openssl/params.h>
 
 #include "totp.h"
 
@@ -343,4 +347,274 @@ totp_state_save(const char *dir, const char *user, const struct totp_state *st)
 	snprintf(data, sizeof(data), "last=%" PRIu64 "\nfails=%u\nsince=%jd\n",
 	    st->last, st->fails, (intmax_t)st->since);
 	return (write_private(dir, path, data));
+}
+
+/*
+ * Codes de secours.
+ *
+ * Paramètres Argon2id : 19 Mio, 2 passes, 1 voie (minimum recommandé par l'OWASP) ;
+ * dix vérifications par tentative restent sous la seconde. Les codes ont environ
+ * 65 bits d'entropie : la lenteur d'Argon2id n'est qu'une marge supplémentaire.
+ * Format d'une ligne : argon2id:<mémoire Kio>:<passes>:<voies>:<sel hex>:<empreinte hex>
+ */
+#define RC_MEM		19456
+#define RC_ITER		2
+#define RC_LANES	1
+#define RC_SALT		16
+#define RC_HASH		32
+#define RC_LINE		(9 + 3 * 11 + 2 * RC_SALT + 2 * RC_HASH + 8)
+
+int
+recovery_normalize(const char *in, char out[RECOVERY_LEN + 1])
+{
+	size_t n = 0;
+	const char *p;
+
+	for (p = in; *p != '\0'; p++) {
+		int c = tolower((unsigned char)*p);
+
+		if (c == ' ' || c == '\t')
+			continue;
+		if (n == RECOVERY_LEN || strchr(RECOVERY_ALPHABET, c) == NULL ||
+		    c == '\0')
+			return (-1);
+		out[n++] = (char)c;
+	}
+	out[n] = '\0';
+	return (n == RECOVERY_LEN ? 0 : -1);
+}
+
+void
+recovery_generate(char code[RECOVERY_LEN + 1], char shown[RECOVERY_SHOWN])
+{
+	static const char a[] = RECOVERY_ALPHABET;
+	size_t i, j = 0;
+
+	for (i = 0; i < RECOVERY_LEN; i++) {
+		code[i] = a[arc4random_uniform(sizeof(a) - 1)];
+		if (i > 0 && i % 4 == 0)
+			shown[j++] = ' ';
+		shown[j++] = code[i];
+	}
+	code[RECOVERY_LEN] = '\0';
+	shown[j] = '\0';
+}
+
+int
+recovery_argon2id(const void *pw, size_t pwlen, const uint8_t *salt,
+    size_t saltlen, uint32_t mem, uint32_t iter, uint32_t lanes,
+    uint8_t *out, size_t outlen)
+{
+	OSSL_PARAM params[6], *p = params;
+	EVP_KDF *kdf;
+	EVP_KDF_CTX *ctx = NULL;
+	int rc = -1;
+
+	if ((kdf = EVP_KDF_fetch(NULL, "ARGON2ID", NULL)) == NULL ||
+	    (ctx = EVP_KDF_CTX_new(kdf)) == NULL)
+		goto out;
+	*p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_PASSWORD,
+	    (void *)(uintptr_t)pw, pwlen);
+	*p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SALT,
+	    (void *)(uintptr_t)salt, saltlen);
+	*p++ = OSSL_PARAM_construct_uint32(OSSL_KDF_PARAM_ITER, &iter);
+	*p++ = OSSL_PARAM_construct_uint32(OSSL_KDF_PARAM_ARGON2_MEMCOST, &mem);
+	*p++ = OSSL_PARAM_construct_uint32(OSSL_KDF_PARAM_ARGON2_LANES, &lanes);
+	*p = OSSL_PARAM_construct_end();
+	if (EVP_KDF_derive(ctx, out, outlen, params) == 1)
+		rc = 0;
+out:
+	EVP_KDF_CTX_free(ctx);
+	EVP_KDF_free(kdf);
+	return (rc);
+}
+
+static void
+hex_encode(const uint8_t *in, size_t len, char *out)
+{
+	static const char h[] = "0123456789abcdef";
+	size_t i;
+
+	for (i = 0; i < len; i++) {
+		out[2 * i] = h[in[i] >> 4];
+		out[2 * i + 1] = h[in[i] & 0xf];
+	}
+	out[2 * len] = '\0';
+}
+
+static int
+hex_decode(const char *in, uint8_t *out, size_t len)
+{
+	size_t i;
+	unsigned v;
+
+	if (strlen(in) != 2 * len)
+		return (-1);
+	for (i = 0; i < len; i++) {
+		if (!isxdigit((unsigned char)in[2 * i]) ||
+		    !isxdigit((unsigned char)in[2 * i + 1]) ||
+		    sscanf(in + 2 * i, "%2x", &v) != 1)
+			return (-1);
+		out[i] = (uint8_t)v;
+	}
+	return (0);
+}
+
+struct rc_entry {
+	uint32_t	mem, iter, lanes;
+	uint8_t		salt[RC_SALT];
+	uint8_t		hash[RC_HASH];
+};
+
+static int
+rc_parse(char *line, struct rc_entry *e)
+{
+	char *f[6], *s = line;
+	int i;
+
+	for (i = 0; i < 6; i++)
+		if ((f[i] = strsep(&s, ":")) == NULL)
+			return (-1);
+	if (s != NULL || strcmp(f[0], "argon2id") != 0)
+		return (-1);
+	e->mem = (uint32_t)strtoul(f[1], NULL, 10);
+	e->iter = (uint32_t)strtoul(f[2], NULL, 10);
+	e->lanes = (uint32_t)strtoul(f[3], NULL, 10);
+	if (e->mem < 8192 || e->mem > 1048576 || e->iter < 1 || e->iter > 10 ||
+	    e->lanes < 1 || e->lanes > 8)
+		return (-1);
+	return (hex_decode(f[4], e->salt, RC_SALT) != 0 ||
+	    hex_decode(f[5], e->hash, RC_HASH) != 0 ? -1 : 0);
+}
+
+static int
+rc_format(const struct rc_entry *e, char *buf, size_t sz)
+{
+	char salt[2 * RC_SALT + 1], hash[2 * RC_HASH + 1];
+
+	hex_encode(e->salt, RC_SALT, salt);
+	hex_encode(e->hash, RC_HASH, hash);
+	return (snprintf(buf, sz, "argon2id:%u:%u:%u:%s:%s\n", e->mem, e->iter,
+	    e->lanes, salt, hash) >= (int)sz ? -1 : 0);
+}
+
+/* Lit toutes les entrées ; -1 si fichier absent ou invalide. */
+static int
+rc_load(const char *dir, const char *user, struct rc_entry *e, size_t max)
+{
+	char path[PATH_MAX], line[RC_LINE + 64];
+	size_t n = 0;
+	FILE *fp;
+
+	if (path_of(path, sizeof(path), dir, user, ".recovery") != 0 ||
+	    (fp = open_private(path)) == NULL)
+		return (-1);
+	while (fgets(line, sizeof(line), fp) != NULL) {
+		line[strcspn(line, "\r\n")] = '\0';
+		if (line[0] == '#' || line[0] == '\0')
+			continue;
+		if (n == max || rc_parse(line, &e[n]) != 0) {
+			fclose(fp);
+			return (-1);
+		}
+		n++;
+	}
+	fclose(fp);
+	return ((int)n);
+}
+
+static int
+rc_store(const char *dir, const char *user, const struct rc_entry *e, size_t n)
+{
+	char path[PATH_MAX], data[64 + RECOVERY_COUNT * (RC_LINE + 8)];
+	size_t i, off;
+
+	if (path_of(path, sizeof(path), dir, user, ".recovery") != 0)
+		return (-1);
+	off = (size_t)snprintf(data, sizeof(data),
+	    "# Codes de secours CloisonOS : empreintes Argon2id, usage unique.\n");
+	for (i = 0; i < n; i++) {
+		if (rc_format(&e[i], data + off, sizeof(data) - off) != 0)
+			return (-1);
+		off += strlen(data + off);
+	}
+	return (write_private(dir, path, data));
+}
+
+int
+recovery_save(const char *dir, const char *user,
+    char codes[][RECOVERY_LEN + 1], size_t n)
+{
+	struct rc_entry e[RECOVERY_COUNT];
+	size_t i;
+	int rc = -1;
+
+	if (n > RECOVERY_COUNT)
+		return (-1);
+	for (i = 0; i < n; i++) {
+		e[i].mem = RC_MEM;
+		e[i].iter = RC_ITER;
+		e[i].lanes = RC_LANES;
+		arc4random_buf(e[i].salt, RC_SALT);
+		if (recovery_argon2id(codes[i], RECOVERY_LEN, e[i].salt, RC_SALT,
+		    RC_MEM, RC_ITER, RC_LANES, e[i].hash, RC_HASH) != 0)
+			goto out;
+	}
+	rc = rc_store(dir, user, e, n);
+out:
+	explicit_bzero(e, sizeof(e));
+	return (rc);
+}
+
+int
+recovery_count(const char *dir, const char *user)
+{
+	struct rc_entry e[RECOVERY_COUNT];
+	int n;
+
+	n = rc_load(dir, user, e, RECOVERY_COUNT);
+	explicit_bzero(e, sizeof(e));
+	return (n);
+}
+
+int
+recovery_consume(const char *dir, const char *user, const char *code,
+    int *remaining)
+{
+	struct rc_entry e[RECOVERY_COUNT];
+	uint8_t h[RC_HASH];
+	int n, i, found = -1, rc = -1, dfd;
+
+	*remaining = -1;
+	/* Verrou sur le répertoire : deux connexions ne consomment pas le même code. */
+	if ((dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0)
+		return (-1);
+	if (flock(dfd, LOCK_EX) != 0)
+		goto out;
+	if ((n = rc_load(dir, user, e, RECOVERY_COUNT)) < 0)
+		goto out;
+	/* Toutes les entrées sont calculées : la durée ne dépend pas de la position. */
+	for (i = 0; i < n; i++) {
+		if (recovery_argon2id(code, strlen(code), e[i].salt, RC_SALT,
+		    e[i].mem, e[i].iter, e[i].lanes, h, RC_HASH) != 0)
+			goto out;
+		if (timingsafe_bcmp(h, e[i].hash, RC_HASH) == 0 && found < 0)
+			found = i;
+	}
+	if (found < 0) {
+		*remaining = n;
+		rc = 0;
+		goto out;
+	}
+	for (i = found; i < n - 1; i++)
+		e[i] = e[i + 1];
+	if (rc_store(dir, user, e, (size_t)(n - 1)) != 0)
+		goto out;		/* sans retrait, le code resterait rejouable */
+	*remaining = n - 1;
+	rc = 1;
+out:
+	explicit_bzero(e, sizeof(e));
+	explicit_bzero(h, sizeof(h));
+	close(dfd);			/* libère le verrou */
+	return (rc);
 }
