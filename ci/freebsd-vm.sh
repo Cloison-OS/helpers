@@ -1,8 +1,9 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-2-Clause
 #
-# Lance ci/check.sh dans une VM FreeBSD (image officielle BASIC-CLOUDINIT, empreinte
-# SHA-512 vérifiée) sous QEMU/KVM, depuis un runner Linux. Aucune action ni image tierce.
+# Lance ci/check.sh, puis le test fonctionnel de cloison-authd, dans une VM FreeBSD
+# (image officielle BASIC-CLOUDINIT, empreinte SHA-512 vérifiée) sous QEMU/KVM, depuis
+# un runner Linux. Aucune action ni image tierce.
 # Usage : sh ci/freebsd-vm.sh (depuis la racine du dépôt).
 set -eu
 
@@ -38,6 +39,16 @@ users:
     ssh_authorized_keys:
       - $(cat "$WORK/key.pub")
 ssh_pwauth: false
+# Test fonctionnel de cloison-authd (root) : doas et Python sur la VM de test
+# seulement, jamais sur l'appliance (ADR-0012).
+packages:
+  - doas
+  - python3
+write_files:
+  - path: /usr/local/etc/doas.conf
+    content: |
+      permit nopass ci as root
+    permissions: '0400'
 EOT
 xorriso -as mkisofs -quiet -V cidata -J -R -o "$WORK/seed.iso" "$WORK/seed" 2>/dev/null
 
@@ -68,5 +79,15 @@ until $SSH true 2>/dev/null; do
 done
 echo "== VM prête après environ $((i * 5)) s"
 
+# Paquets du test fonctionnel, installés par cloud-init pendant le démarrage.
+i=0
+until $SSH 'command -v python3 >/dev/null && doas true' 2>/dev/null; do
+	i=$((i + 1))
+	[ "$i" -lt 120 ] || { echo "ÉCHEC : doas ou python3 absents après 10 min"; exit 1; }
+	sleep 5
+done
+
 git ls-files -z | xargs -0 tar -cf - | $SSH 'mkdir src && tar -C src -xf -'
 $SSH 'cd src && sh ci/check.sh'
+echo "== cloison_authd : test fonctionnel (PAM, TOTP, codes de secours, groupe)"
+$SSH 'cd src && doas python3 -I cloison_authd/test_functional.py "$PWD"'

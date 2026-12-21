@@ -3,3 +3,5 @@
 *.o
 pam_cloison_totp/cloison-totp
 pam_cloison_totp/test_totp
+cloison_authd/cloison-authd
+cloison_authd/test_authd
