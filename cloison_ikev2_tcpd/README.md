@@ -7,7 +7,9 @@ cloison-ikev2-tcpd client --listen 127.0.0.1:14500 --gateway vpn.example.org
 cloison-ikev2-tcpd server --listen 0.0.0.0 --charon 127.0.0.1:4500 [--max-conns 256]
 ```
 
-**Port TCP par défaut : 443**, le plus utilisé pour IKEv2 sur TCP, car il traverse les réseaux qui ne laissent passer que HTTPS. Il s'applique à la passerelle (`--gateway`) et à l'écoute du mode serveur (`--listen`) quand aucun port n'est donné. La passerelle peut être désignée par un nom.
+**Ports TCP par défaut**, quand aucun port n'est donné :
+- **client** (`--gateway`) : **443**, le plus utilisé pour IKEv2 sur TCP, car il traverse les réseaux qui ne laissent passer que HTTPS. La passerelle peut être désignée par un nom ;
+- **serveur** (`--listen`) : **4500**. La passerelle **redirige TCP 443 vers TCP 4500** (règle `rdr` de pf), selon l'usage courant ; c'est aussi le port TCP par défaut de Libreswan. Comme 4500 n'est pas un port privilégié, le relais de la passerelle tourne **sans aucun privilège dès son démarrage**. Il n'y a pas de conflit avec charon, qui utilise UDP 4500.
 
 ## Principe
 - Côté IKE, le relais parle UDP en boucle locale avec charon ; côté réseau, TCP.
