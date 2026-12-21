@@ -25,7 +25,10 @@ struct Shared {
 /// Relaie entre `udp` (déjà liée en boucle locale) et la passerelle `gateway`.
 /// Ne rend la main qu'en cas d'erreur sur la socket UDP.
 pub fn serve(udp: UdpSocket, gateway: SocketAddr) -> io::Result<()> {
-    let shared = Arc::new(Mutex::new(Shared { tcp: None, charon: None }));
+    let shared = Arc::new(Mutex::new(Shared {
+        tcp: None,
+        charon: None,
+    }));
     let mut buf = vec![0u8; 65536];
     loop {
         let (n, from) = udp.recv_from(&mut buf)?;
@@ -96,7 +99,9 @@ fn downstream(mut tcp: TcpStream, udp: UdpSocket, shared: Arc<Mutex<Shared>>) {
     let mut st = shared.lock().unwrap();
     // Ne libère que si c'est encore cette connexion (une nouvelle a pu être ouverte).
     if let Some(cur) = &st.tcp {
-        if cur.peer_addr().ok() == tcp.peer_addr().ok() && cur.local_addr().ok() == tcp.local_addr().ok() {
+        if cur.peer_addr().ok() == tcp.peer_addr().ok()
+            && cur.local_addr().ok() == tcp.local_addr().ok()
+        {
             st.tcp = None;
         }
     }

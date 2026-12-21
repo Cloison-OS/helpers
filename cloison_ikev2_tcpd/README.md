@@ -3,9 +3,11 @@
 Relais IKEv2 et ESP sur TCP (**RFC 9329**, qui remplace la RFC 8229) de CloisonOS, en Rust, avec la bibliothèque standard seule ([ADR-0019](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0019-remote-access-vpn.md), [ADR-0033](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0033-windows-nomad-client.md)). Le chiffrement ESP reste dans charon ou dans le noyau : le relais ne voit aucune clé.
 
 ```
-cloison-ikev2-tcpd client --listen 127.0.0.1:14500 --gateway 192.0.2.1:443
-cloison-ikev2-tcpd server --listen 0.0.0.0:443 --charon 127.0.0.1:4500 [--max-conns 256]
+cloison-ikev2-tcpd client --listen 127.0.0.1:14500 --gateway vpn.example.org
+cloison-ikev2-tcpd server --listen 0.0.0.0 --charon 127.0.0.1:4500 [--max-conns 256]
 ```
+
+**Port TCP par défaut : 443**, le plus utilisé pour IKEv2 sur TCP, car il traverse les réseaux qui ne laissent passer que HTTPS. Il s'applique à la passerelle (`--gateway`) et à l'écoute du mode serveur (`--listen`) quand aucun port n'est donné. La passerelle peut être désignée par un nom.
 
 ## Principe
 - Côté IKE, le relais parle UDP en boucle locale avec charon ; côté réseau, TCP.

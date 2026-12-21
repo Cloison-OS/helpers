@@ -48,7 +48,13 @@ fn session(mut tcp: TcpStream, charon: SocketAddr) -> io::Result<()> {
     read_preamble(&mut tcp)?;
     tcp.set_read_timeout(None)?;
 
-    let bind: SocketAddr = if charon.is_ipv4() { "127.0.0.1:0" } else { "[::1]:0" }.parse().unwrap();
+    let bind: SocketAddr = if charon.is_ipv4() {
+        "127.0.0.1:0"
+    } else {
+        "[::1]:0"
+    }
+    .parse()
+    .unwrap();
     let udp = UdpSocket::bind(bind)?;
     udp.connect(charon)?;
 

@@ -31,7 +31,10 @@ pub fn is_nat_keepalive(datagram: &[u8]) -> bool {
 /// Encode un datagramme en trame RFC 9329.
 pub fn encode(payload: &[u8]) -> io::Result<Vec<u8>> {
     if payload.is_empty() || payload.len() > MAX_PAYLOAD {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "taille de trame hors limites"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "taille de trame hors limites",
+        ));
     }
     let len = (payload.len() + 2) as u16;
     let mut frame = Vec::with_capacity(payload.len() + 2);
@@ -58,7 +61,10 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Option<Vec<u8>>> {
     }
     let len = u16::from_be_bytes(hdr) as usize;
     if len < 3 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "trame vide ou longueur invalide"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trame vide ou longueur invalide",
+        ));
     }
     let mut payload = vec![0u8; len - 2];
     r.read_exact(&mut payload)?;
@@ -70,7 +76,10 @@ pub fn read_preamble<R: Read>(r: &mut R) -> io::Result<()> {
     let mut buf = [0u8; 6];
     r.read_exact(&mut buf)?;
     if &buf != PREAMBLE {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "préambule IKETCP absent"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "préambule IKETCP absent",
+        ));
     }
     Ok(())
 }
@@ -93,13 +102,19 @@ mod tests {
     fn limits() {
         assert!(encode(&[]).is_err());
         assert!(encode(&vec![1u8; MAX_PAYLOAD + 1]).is_err());
-        assert_eq!(encode(&vec![1u8; MAX_PAYLOAD]).unwrap().len(), u16::MAX as usize);
+        assert_eq!(
+            encode(&vec![1u8; MAX_PAYLOAD]).unwrap().len(),
+            u16::MAX as usize
+        );
     }
 
     #[test]
     fn rejects_bad_frames() {
         for bad in [&[0u8, 0][..], &[0, 1], &[0, 2]] {
-            assert!(read_frame(&mut Cursor::new(bad.to_vec())).is_err(), "{bad:?}");
+            assert!(
+                read_frame(&mut Cursor::new(bad.to_vec())).is_err(),
+                "{bad:?}"
+            );
         }
         // longueur annoncée plus grande que les données : fin de flux inattendue
         assert!(read_frame(&mut Cursor::new(vec![0, 10, 1, 2])).is_err());

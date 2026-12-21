@@ -33,7 +33,9 @@ fn client_server_round_trip() {
 
     // faux charon du client
     let charon = UdpSocket::bind("127.0.0.1:0").unwrap();
-    charon.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    charon
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     let mut buf = [0u8; 65536];
 
     charon.send_to(&[0xFF], relay_addr).unwrap(); // keepalive : jamais relayé
