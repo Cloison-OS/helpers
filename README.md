@@ -2,7 +2,7 @@
 
 Helpers privilégiés minimaux (Rust ou C audité, Capsicum) : pf, ifconfig, jails, FIB. Dépôt séparé pour un périmètre d'audit réduit.
 
-- **Phase** : après validation de l'ADR-0013 ; premier composant : `pam_cloison_totp` (ADR-0027, 2026-12-13)
+- **Phase** : ADR-0013 décidé (2026-12-21) ; composants : `pam_cloison_totp` (TOTP et codes de secours, ADR-0029) et `cloison-authd` (vérification des identifiants pour l'API, squelette v0)
 - **Visibilité recommandée** : public
 - **Contenu** : un binaire par privilège, revue renforcée (CODEOWNERS).
 
@@ -13,4 +13,5 @@ officielle FreeBSD (empreinte SHA-512 vérifiée) sous QEMU/KVM avec `ci/freebsd
 action ni image tierce. Contrôles :
 compilation sans avertissement (`-Werror`), tests, analyse statique `clang --analyze`,
 protections des binaires (RELRO, `BIND_NOW`, PIE, pile non exécutable, binaires strippés),
-aucune référence à SHA-1 ni MD5 (ADR-0009).
+aucune référence à SHA-1 ni MD5 (ADR-0009). La CI lance ensuite le test fonctionnel de
+`cloison-authd` (PAM, TOTP, codes de secours), en root dans la VM de test.
