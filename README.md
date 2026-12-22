@@ -15,3 +15,10 @@ compilation sans avertissement (`-Werror`), tests, analyse statique `clang --ana
 protections des binaires (RELRO, `BIND_NOW`, PIE, pile non exécutable, binaires strippés),
 aucune référence à SHA-1 ni MD5 (ADR-0009). La CI lance ensuite le test fonctionnel de
 `cloison-authd` (PAM, TOTP, codes de secours), en root dans la VM de test.
+
+Helpers en Rust : `sh ci/check-rust.sh` sous Linux (CI et poste de développement), avec la
+chaîne figée par `rust-toolchain.toml` de chaque crate. Contrôles : format (`cargo fmt`),
+`clippy` sans avertissement, tests, aucune dépendance externe (`Cargo.lock` à un seul paquet),
+compilation optimisée pour Linux et Windows (`x86_64-pc-windows-gnu`), protections du binaire
+ELF (PIE, RELRO, `BIND_NOW`, pile non exécutable, strippé) et du binaire PE (ASLR haute
+entropie, DEP), importations Windows limitées aux DLL système.
