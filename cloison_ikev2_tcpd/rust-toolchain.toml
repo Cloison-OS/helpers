@@ -1,0 +1,7 @@
+# Chaîne Rust figée : même compilateur en CI, sur le poste de développement et au
+# builder (rustup l'installe à la première commande cargo dans ce dossier).
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+targets = ["x86_64-pc-windows-gnu"]
+profile = "minimal"

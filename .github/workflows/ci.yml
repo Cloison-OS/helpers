@@ -40,3 +40,22 @@ jobs:
 
       - name: Contrôles dans FreeBSD 15.2
         run: sh ci/freebsd-vm.sh
+
+  rust:
+    name: Rust (format, clippy, tests, Windows)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # rustup est fourni par l'image du runner ; la chaîne figée (rust-toolchain.toml)
+      # s'installe à la première commande cargo. MinGW-w64 pour la cible Windows.
+      - name: MinGW-w64
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 >/dev/null
+
+      - name: Contrôles Rust
+        run: sh ci/check-rust.sh
