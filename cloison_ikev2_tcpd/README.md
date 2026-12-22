@@ -1,0 +1,45 @@
+# cloison-ikev2-tcpd
+
+Relais IKEv2 et ESP sur TCP (**RFC 9329**, qui remplace la RFC 8229) de CloisonOS, en Rust, avec la bibliothèque standard seule ([ADR-0019](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0019-remote-access-vpn.md), [ADR-0033](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0033-windows-nomad-client.md)). Le chiffrement ESP reste dans charon ou dans le noyau : le relais ne voit aucune clé.
+
+```
+cloison-ikev2-tcpd client --listen 127.0.0.1:14500 --gateway vpn.example.org
+cloison-ikev2-tcpd server --listen 0.0.0.0 --charon 127.0.0.1:4500 [--max-conns 256]
+```
+
+**Ports TCP par défaut**, quand aucun port n'est donné :
+- **client** (`--gateway`) : **443**, le plus utilisé pour IKEv2 sur TCP, car il traverse les réseaux qui ne laissent passer que HTTPS. La passerelle peut être désignée par un nom ;
+- **serveur** (`--listen`) : **4500**. La passerelle **redirige TCP 443 vers TCP 4500** (règle `rdr` de pf), selon l'usage courant ; c'est aussi le port TCP par défaut de Libreswan. Comme 4500 n'est pas un port privilégié, le relais de la passerelle tourne **sans aucun privilège dès son démarrage**. Il n'y a pas de conflit avec charon, qui utilise UDP 4500.
+
+## Principe
+- Côté IKE, le relais parle UDP en boucle locale avec charon ; côté réseau, TCP.
+- Flux TCP : préambule `IKETCP`, puis des trames faites d'une longueur sur 16 bits (longueur comprise) suivie d'un datagramme.
+- **Chaque datagramme UDP correspond à une trame**, dans les deux sens : l'IKE précédé du marqueur non-ESP (4 octets nuls), l'ESP tel quel.
+- Les trames vides, trop longues ou tronquées sont refusées, et le préambule est vérifié. Les keepalives NAT-T (`0xFF`) ne sont jamais relayés.
+
+## Mode client (client Windows, client-windows lot 3)
+Le relais écoute en UDP sur la **boucle locale seulement** et refuse tout autre émetteur. Il ouvre la connexion TCP à la demande, et la rouvre après une coupure : charon retransmet.
+
+**Configuration de charon**, vérifiée dans le code de strongSwan 6.2.0 (`sender.c`, `receiver.c`, `ike_sa.c`) :
+- strongSwan ajoute le marqueur non-ESP seulement si **ni le port source ni le port destination ne vaut 500**, et ne bascule vers 4500 que si l'un des deux vaut 500 ;
+- côté client, charon doit donc utiliser des ports locaux autres que 500 et 4500, et voir la passerelle à l'adresse du relais :
+
+```
+# strongswan.conf
+charon { port = 14600  port_nat_t = 14601 }
+# swanctl.conf, connexion en mode TCP
+local_port = 14601
+remote_addrs = 127.0.0.1
+remote_port = 14500
+encap = yes
+```
+
+En mode TCP, le client n'occupe ainsi ni UDP 500 ni UDP 4500, et n'entre pas en conflit avec le service IKE de Windows (IKEEXT).
+
+## Mode serveur
+**Minimal**, pour les essais du mode client : une connexion TCP, une socket UDP locale vers charon (un port source par session), un plafond de connexions. Le relais de la passerelle durci, c'est-à-dire sans privilège, avec Capsicum, des limites par origine et un journal, est l'objet de [helpers#5](https://github.com/Cloison-OS/helpers/issues/5).
+
+## Tests
+`cargo test` lance :
+- les tests du cadrage : encodage, limites, trames invalides, préambule, keepalive ;
+- un test de bout en bout en local : faux charon client, relais client, TCP, relais serveur, faux charon passerelle, dans les deux sens.
