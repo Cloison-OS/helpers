@@ -53,7 +53,7 @@ ifconfig_lo0="inet 127.0.0.1/8 -rxcsum -txcsum -rxcsum6 -txcsum6"
 ```
 
 - **L'alias `127.0.0.2/32` sur `lo0`.** Sous FreeBSD, seule `127.0.0.1` est configurée sur `lo0` : l'adresse de `--source` doit y être déclarée en alias.
-- **Le délestage des sommes de contrôle désactivé sur `lo0`.** L'ESP arrive alors par `lo0`. Sans ce réglage, la réponse à un paquet reçu par le tunnel, par exemple la réponse ICMP à un ping, est corrompue avant d'être chiffrée. Le client la reçoit avec le numéro de séquence ICMP remplacé par 65535 et une somme ICMP invalide, et la rejette. La cause probable est une métadonnée de somme de contrôle laissée par `lo0` sur le paquet. Ce défaut du noyau a été constaté sous FreeBSD 15.
+- **Le délestage des sommes de contrôle désactivé sur `lo0`.** L'ESP arrive alors par `lo0`. Sans ce réglage, la réponse à un paquet reçu par le tunnel, par exemple la réponse ICMP à un ping, est corrompue avant d'être chiffrée. Le client la reçoit avec le numéro de séquence ICMP remplacé par 65535 et une somme ICMP invalide, et la rejette. En cause, la demande de somme UDP différée du datagramme envoyé par le relais : avec `txcsum` sur `lo0`, elle reste sur le paquet déchiffré. La sortie IPsec calcule alors une somme UDP sur la réponse ICMP et l'écrit à l'octet 6. Seul `-txcsum` est nécessaire ; les quatre réglages sont désactivés par symétrie avec IPv6. Ce défaut du noyau a été constaté sous FreeBSD 15.2 ; analyse détaillée dans le dépôt lab, `bancs/client-windows/FREEBSD-LO0-CSUM.md`.
 
 Ces deux constats viennent du banc client Windows (VM Hyper-V face à `ike0`).
 
