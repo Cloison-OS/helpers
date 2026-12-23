@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause
 //
 //   cloison-ikev2-tcpd client --listen 127.0.0.1:14500 --gateway vpn.example.org
-//   cloison-ikev2-tcpd server --listen 0.0.0.0 --charon 127.0.0.1:4500 [--max-conns 256]
+//   cloison-ikev2-tcpd server --listen 0.0.0.0 --charon 127.0.0.1:4500 --source 127.0.0.2 [--max-conns 256]
+//
+// --source : adresse d'où le serveur parle à charon, distincte de celle de charon
+// (voir server.rs) ; sur la passerelle, un alias de lo0.
 //
 // Ports TCP par défaut : le client vise 443, le plus utilisé pour IKEv2 sur TCP (il
 // traverse les réseaux qui ne laissent passer que HTTPS) ; le serveur écoute sur 4500,
@@ -63,6 +66,12 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("server") => {
             let listen = tcp_addr(args, "--listen", SERVER_TCP_PORT)?;
             let charon = addr(args, "--charon")?;
+            let source: IpAddr = arg(args, "--source")
+                .ok_or("--source manquant (adresse distincte de celle de charon)")?
+                .parse()
+                .map_err(|_| "--source : adresse IP invalide".to_string())?;
+            cloison_ikev2_tcpd::server::check_source(source, charon)
+                .map_err(|e| format!("--source {source} : {e}"))?;
             let max = arg(args, "--max-conns")
                 .map(|v| v.parse().unwrap_or(0))
                 .unwrap_or(256);
@@ -70,8 +79,8 @@ fn run(args: &[String]) -> Result<(), String> {
                 return Err("--max-conns hors de [1, 4096]".into());
             }
             let l = TcpListener::bind(listen).map_err(|e| format!("écoute {listen} : {e}"))?;
-            eprintln!("cloison-ikev2-tcpd: serveur, TCP {listen} -> UDP {charon}");
-            cloison_ikev2_tcpd::server::serve(l, charon, max).map_err(|e| e.to_string())
+            eprintln!("cloison-ikev2-tcpd: serveur, TCP {listen} -> UDP {charon} depuis {source}");
+            cloison_ikev2_tcpd::server::serve(l, charon, source, max).map_err(|e| e.to_string())
         }
         _ => Err("usage : cloison-ikev2-tcpd client|server ...".into()),
     }
