@@ -4,7 +4,7 @@ Relais IKEv2 et ESP sur TCP (**RFC 9329**, qui remplace la RFC 8229) de CloisonO
 
 ```
 cloison-ikev2-tcpd client --listen 127.0.0.1:14500 --gateway vpn.example.org
-cloison-ikev2-tcpd server --listen 0.0.0.0 --charon 127.0.0.1:4500 [--max-conns 256]
+cloison-ikev2-tcpd server --listen 0.0.0.0 --charon 127.0.0.1:4500 --source 127.0.0.2 [--max-conns 256]
 ```
 
 **Ports TCP par défaut**, quand aucun port n'est donné :
@@ -38,6 +38,24 @@ En mode TCP, le client n'occupe ainsi ni UDP 500 ni UDP 4500, et n'entre pas en 
 
 ## Mode serveur
 **Minimal**, pour les essais du mode client : une connexion TCP, une socket UDP locale vers charon (un port source par session), un plafond de connexions. Le relais de la passerelle durci, c'est-à-dire sans privilège, avec Capsicum, des limites par origine et un journal, est l'objet de [helpers#5](https://github.com/Cloison-OS/helpers/issues/5).
+
+Une session se termine dès que le client ferme la connexion TCP, et sa place est alors libérée.
+
+### Adresse source vers charon (`--source`, obligatoire)
+Le relais serveur parle à charon depuis l'adresse donnée par `--source`. Elle **doit différer de l'adresse de charon**, et le relais refuse de démarrer sinon. Si la source était `127.0.0.1` comme charon, les deux SA ESP d'un client porteraient les mêmes adresses. La SAD du noyau ne distinguerait plus le sens entrant du sens sortant. Sous FreeBSD 15, les réponses partent alors chiffrées avec le SA entrant, et le client les rejette.
+
+### Réglages de la passerelle FreeBSD
+Deux réglages de `lo0` sont nécessaires, dans `/etc/rc.conf` :
+
+```sh
+ifconfig_lo0_alias0="inet 127.0.0.2/32"    # adresse de --source
+ifconfig_lo0="inet 127.0.0.1/8 -rxcsum -txcsum -rxcsum6 -txcsum6"
+```
+
+- **L'alias `127.0.0.2/32` sur `lo0`.** Sous FreeBSD, seule `127.0.0.1` est configurée sur `lo0` : l'adresse de `--source` doit y être déclarée en alias.
+- **Le délestage des sommes de contrôle désactivé sur `lo0`.** L'ESP arrive alors par `lo0`. Sans ce réglage, la réponse à un paquet reçu par le tunnel, par exemple la réponse ICMP à un ping, est corrompue avant d'être chiffrée. Le client la reçoit avec le numéro de séquence ICMP remplacé par 65535 et une somme ICMP invalide, et la rejette. En cause, la demande de somme UDP différée du datagramme envoyé par le relais : avec `txcsum` sur `lo0`, elle reste sur le paquet déchiffré. La sortie IPsec calcule alors une somme UDP sur la réponse ICMP et l'écrit à l'octet 6. Seul `-txcsum` est nécessaire ; les quatre réglages sont désactivés par symétrie avec IPv6. Ce défaut du noyau a été constaté sous FreeBSD 15.2 ; analyse détaillée dans le dépôt lab, `bancs/client-windows/FREEBSD-LO0-CSUM.md`.
+
+Ces deux constats viennent du banc client Windows (VM Hyper-V face à `ike0`).
 
 ## Tests
 `cargo test` lance :
