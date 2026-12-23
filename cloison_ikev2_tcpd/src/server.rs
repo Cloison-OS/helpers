@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause
 //
-// Mode serveur MINIMAL : il sert aux essais du mode client. Le relais de la
-// passerelle, durci (sans privilège, Capsicum, limites par origine, journal), est
-// l'objet de helpers#5.
+// Mode serveur : relais de la passerelle (helpers#5).
 //
 // Une connexion TCP = une socket UDP locale vers charon, avec son propre port source :
-// charon distingue ainsi les sessions.
+// charon distingue ainsi les sessions. Le journal relie chaque session à ce port, ce
+// qui rattache les lignes de charon (« 127.0.0.2[port] ») à l'adresse réelle du client.
 //
 // Adresse source vers charon (`source`) : elle doit DIFFÉRER de celle de charon.
 // Sinon les deux SA ESP d'un client ont les mêmes adresses (127.0.0.1 -> 127.0.0.1)
@@ -13,21 +12,76 @@
 // sous FreeBSD 15, les réponses partent chiffrées avec le SA entrant et le client
 // les rejette. Sur la passerelle : alias 127.0.0.2/32 sur lo0, et
 // `--source 127.0.0.2`.
+//
+// Limites : plafond global de sessions, plafond par adresse d'origine, délai du
+// préambule, délai d'inactivité (aucune trame complète dans un sens ni dans l'autre),
+// délai d'écriture vers un client qui ne lit plus.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{read_frame, read_preamble, write_frame};
 
 /// Délai de réception du préambule.
 pub const PREAMBLE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Intervalle auquel le fil charon -> client vérifie la fin de session.
+/// Délai d'écriture vers le client : au-delà, la session est close.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Délai d'inactivité par défaut : quatre fois la DPD (30 s) des profils CloisonOS.
+pub const DEFAULT_IDLE: Duration = Duration::from_secs(120);
+/// Plafond par défaut de sessions simultanées d'une même adresse d'origine.
+pub const DEFAULT_PER_ORIGIN: usize = 8;
+/// Intervalle auquel le fil charon -> client vérifie la fin de session et l'inactivité.
 const STOP_POLL: Duration = Duration::from_millis(250);
+/// Intervalle minimal entre deux lignes de journal sur les connexions refusées.
+const REFUSAL_LOG_EVERY: Duration = Duration::from_secs(10);
+
+/// Paramètres du relais serveur.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Adresse UDP de charon.
+    pub charon: SocketAddr,
+    /// Adresse d'où le relais parle à charon, distincte de celle de charon.
+    pub source: IpAddr,
+    /// Sessions simultanées, toutes origines confondues.
+    pub max_conns: usize,
+    /// Sessions simultanées d'une même origine (adresse IPv4, préfixe IPv6 /64).
+    pub max_per_origin: usize,
+    /// Durée sans trame complète, dans un sens ni dans l'autre, avant fermeture.
+    pub idle: Duration,
+}
+
+impl Config {
+    /// Paramètres par défaut, hors adresses.
+    pub fn new(charon: SocketAddr, source: IpAddr) -> Self {
+        Config {
+            charon,
+            source,
+            max_conns: 256,
+            max_per_origin: DEFAULT_PER_ORIGIN,
+            idle: DEFAULT_IDLE,
+        }
+    }
+
+    /// Vérifie les paramètres (voir aussi [`check_source`]).
+    pub fn check(&self) -> io::Result<()> {
+        let invalid = |m: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, m.to_string()));
+        if self.max_conns == 0 || self.max_conns > 4096 {
+            return invalid("plafond de sessions hors de [1, 4096]");
+        }
+        if self.max_per_origin == 0 || self.max_per_origin > self.max_conns {
+            return invalid("plafond par origine hors de [1, plafond de sessions]");
+        }
+        if self.idle < Duration::from_secs(1) {
+            return invalid("délai d'inactivité inférieur à 1 s");
+        }
+        check_source(self.source, self.charon)
+    }
+}
 
 /// Vérifie l'adresse source vers charon : même famille, adresse distincte, et
 /// utilisable (un alias absent échoue ici, au démarrage, et non à la première session).
@@ -44,53 +98,228 @@ pub fn check_source(source: IpAddr, charon: SocketAddr) -> io::Result<()> {
     UdpSocket::bind(SocketAddr::new(source, 0)).map(drop)
 }
 
-/// Accepte les connexions et les relaie vers `charon` depuis `source` ; au plus
-/// `max_conns` à la fois.
-pub fn serve(
-    listener: TcpListener,
-    charon: SocketAddr,
-    source: IpAddr,
-    max_conns: usize,
-) -> io::Result<()> {
-    check_source(source, charon)?;
-    let active = Arc::new(AtomicUsize::new(0));
+/// Clé d'origine pour le plafond : l'adresse IPv4, ou le préfixe /64 d'une adresse
+/// IPv6 (un poste dispose couramment d'un /64 entier ; une IPv4 mappée compte comme IPv4).
+pub fn origin_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+    }
+}
+
+/// Places occupées, au total et par origine.
+struct Slots {
+    total: usize,
+    per_origin: HashMap<IpAddr, usize>,
+}
+
+/// Une place réservée ; rendue en sortant de portée.
+struct Slot {
+    slots: Arc<Mutex<Slots>>,
+    origin: IpAddr,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut s = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        s.total -= 1;
+        if let Some(n) = s.per_origin.get_mut(&self.origin) {
+            *n -= 1;
+            if *n == 0 {
+                s.per_origin.remove(&self.origin);
+            }
+        }
+    }
+}
+
+/// Pourquoi une connexion est refusée.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    Total,
+    Origin,
+}
+
+fn reserve(slots: &Arc<Mutex<Slots>>, origin: IpAddr, cfg: &Config) -> Result<Slot, Refusal> {
+    let mut s = slots.lock().unwrap_or_else(|e| e.into_inner());
+    if s.total >= cfg.max_conns {
+        return Err(Refusal::Total);
+    }
+    let n = s.per_origin.entry(origin).or_insert(0);
+    if *n >= cfg.max_per_origin {
+        return Err(Refusal::Origin);
+    }
+    *n += 1;
+    s.total += 1;
+    Ok(Slot {
+        slots: Arc::clone(slots),
+        origin,
+    })
+}
+
+/// Journal des refus, résumé au plus une fois toutes les `REFUSAL_LOG_EVERY` : une
+/// avalanche de connexions ne doit pas noyer syslog.
+struct RefusalLog {
+    last: Option<Instant>,
+    total: u64,
+    origin: u64,
+}
+
+impl RefusalLog {
+    fn note(&mut self, why: Refusal, from: SocketAddr) {
+        match why {
+            Refusal::Total => self.total += 1,
+            Refusal::Origin => self.origin += 1,
+        }
+        let now = Instant::now();
+        if self
+            .last
+            .is_some_and(|t| now.duration_since(t) < REFUSAL_LOG_EVERY)
+        {
+            return;
+        }
+        eprintln!(
+            "cloison-ikev2-tcpd: connexions refusées : {} (plafond global), {} (plafond par origine) ; dernière de {from}",
+            self.total, self.origin
+        );
+        self.last = Some(now);
+        self.total = 0;
+        self.origin = 0;
+    }
+}
+
+/// Accepte les connexions et les relaie vers charon selon `cfg`.
+pub fn serve(listener: TcpListener, cfg: Config) -> io::Result<()> {
+    cfg.check()?;
+    let cfg = Arc::new(cfg);
+    let slots = Arc::new(Mutex::new(Slots {
+        total: 0,
+        per_origin: HashMap::new(),
+    }));
+    let mut refusals = RefusalLog {
+        last: None,
+        total: 0,
+        origin: 0,
+    };
+    let mut next_id: u64 = 0;
     for conn in listener.incoming() {
         let tcp = match conn {
             Ok(t) => t,
             Err(_) => continue,
         };
-        if active.fetch_add(1, Ordering::SeqCst) >= max_conns {
-            active.fetch_sub(1, Ordering::SeqCst);
-            continue; // la connexion est fermée en sortant de portée
-        }
-        let active = Arc::clone(&active);
-        thread::spawn(move || {
-            if let Err(e) = session(tcp, charon, source) {
-                eprintln!("cloison-ikev2-tcpd: session terminée : {e}");
+        let peer = match tcp.peer_addr() {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        let slot = match reserve(&slots, origin_key(peer.ip()), &cfg) {
+            Ok(s) => s,
+            Err(why) => {
+                refusals.note(why, peer);
+                continue; // la connexion est fermée en sortant de portée
             }
-            active.fetch_sub(1, Ordering::SeqCst);
+        };
+        next_id += 1;
+        let id = next_id;
+        let cfg = Arc::clone(&cfg);
+        thread::spawn(move || {
+            let _slot = slot;
+            session(id, tcp, peer, &cfg);
         });
     }
     Ok(())
 }
 
-fn session(mut tcp: TcpStream, charon: SocketAddr, source: IpAddr) -> io::Result<()> {
-    tcp.set_nodelay(true)?;
-    tcp.set_read_timeout(Some(PREAMBLE_TIMEOUT))?;
-    read_preamble(&mut tcp)?;
-    tcp.set_read_timeout(None)?;
+/// Bilan d'une session, pour le journal.
+#[derive(Default)]
+struct Counters {
+    to_charon: AtomicU64,
+    to_client: AtomicU64,
+    bytes_to_charon: AtomicU64,
+    bytes_to_client: AtomicU64,
+}
 
-    let udp = UdpSocket::bind(SocketAddr::new(source, 0))?;
-    udp.connect(charon)?;
+/// Instant de la dernière trame complète, en millisecondes depuis `start`.
+struct Activity {
+    start: Instant,
+    last_ms: AtomicU64,
+}
+
+impl Activity {
+    fn touch(&self) {
+        let ms = self.start.elapsed().as_millis() as u64;
+        self.last_ms.store(ms, Ordering::Relaxed);
+    }
+    fn idle_for(&self) -> Duration {
+        let now = self.start.elapsed().as_millis() as u64;
+        Duration::from_millis(now.saturating_sub(self.last_ms.load(Ordering::Relaxed)))
+    }
+}
+
+fn session(id: u64, tcp: TcpStream, peer: SocketAddr, cfg: &Config) {
+    let start = Instant::now();
+    let counters = Arc::new(Counters::default());
+    let (local, end) = match relay(id, &tcp, cfg, &counters) {
+        Ok((local, end)) => (local, end),
+        Err((local, e)) => (local, format!("erreur : {e}")),
+    };
+    let local = local.map_or_else(|| "-".to_string(), |a| a.to_string());
+    eprintln!(
+        "cloison-ikev2-tcpd: session {id} close : client {peer}, charon vu depuis {local}, {:.0} s, {} trames ({} o) vers charon, {} trames ({} o) vers le client, {end}",
+        start.elapsed().as_secs_f64(),
+        counters.to_charon.load(Ordering::Relaxed),
+        counters.bytes_to_charon.load(Ordering::Relaxed),
+        counters.to_client.load(Ordering::Relaxed),
+        counters.bytes_to_client.load(Ordering::Relaxed),
+    );
+}
+
+type RelayResult = Result<(Option<SocketAddr>, String), (Option<SocketAddr>, io::Error)>;
+
+fn relay(id: u64, tcp: &TcpStream, cfg: &Config, counters: &Arc<Counters>) -> RelayResult {
+    let mut tcp = tcp.try_clone().map_err(|e| (None, e))?;
+    let setup = |tcp: &TcpStream| -> io::Result<()> {
+        tcp.set_nodelay(true)?;
+        tcp.set_write_timeout(Some(WRITE_TIMEOUT))?;
+        tcp.set_read_timeout(Some(PREAMBLE_TIMEOUT))
+    };
+    setup(&tcp).map_err(|e| (None, e))?;
+    read_preamble(&mut tcp).map_err(|e| (None, e))?;
+    tcp.set_read_timeout(None).map_err(|e| (None, e))?;
+
+    let udp = UdpSocket::bind(SocketAddr::new(cfg.source, 0)).map_err(|e| (None, e))?;
+    let local = udp.local_addr().ok();
+    udp.connect(cfg.charon).map_err(|e| (local, e))?;
+    if let (Some(l), Ok(p)) = (local, tcp.peer_addr()) {
+        eprintln!("cloison-ikev2-tcpd: session {id} ouverte : client {p}, charon vu depuis {l}");
+    }
 
     // charon → client. La socket étant connectée à charon, le noyau écarte tout
-    // datagramme d'une autre origine : le fil se termine sur `stop`, vérifié à
-    // chaque expiration du délai de lecture.
+    // datagramme d'une autre origine : le fil se termine sur `stop`, ou ferme la
+    // session au-delà du délai d'inactivité ; il vérifie l'un et l'autre à chaque
+    // expiration du délai de lecture.
     let stop = Arc::new(AtomicBool::new(false));
-    let up_udp = udp.try_clone()?;
-    up_udp.set_read_timeout(Some(STOP_POLL))?;
-    let mut up_tcp = tcp.try_clone()?;
-    let up_stop = Arc::clone(&stop);
+    let idle_hit = Arc::new(AtomicBool::new(false));
+    let activity = Arc::new(Activity {
+        start: Instant::now(),
+        last_ms: AtomicU64::new(0),
+    });
+    let up_udp = udp.try_clone().map_err(|e| (local, e))?;
+    up_udp
+        .set_read_timeout(Some(STOP_POLL))
+        .map_err(|e| (local, e))?;
+    let mut up_tcp = tcp.try_clone().map_err(|e| (local, e))?;
+    let (up_stop, up_idle, up_act, up_cnt) = (
+        Arc::clone(&stop),
+        Arc::clone(&idle_hit),
+        Arc::clone(&activity),
+        Arc::clone(counters),
+    );
+    let idle = cfg.idle;
     let upstream = thread::spawn(move || {
         let mut buf = vec![0u8; 65536];
         while !up_stop.load(Ordering::SeqCst) {
@@ -100,16 +329,28 @@ fn session(mut tcp: TcpStream, charon: SocketAddr, source: IpAddr) -> io::Result
                     if write_frame(&mut up_tcp, &buf[..n]).is_err() {
                         break;
                     }
+                    up_act.touch();
+                    up_cnt.to_client.fetch_add(1, Ordering::Relaxed);
+                    up_cnt
+                        .bytes_to_client
+                        .fetch_add(n as u64, Ordering::Relaxed);
                 }
                 Err(e)
                     if matches!(
                         e.kind(),
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) => {}
+                    ) =>
+                {
+                    if up_act.idle_for() >= idle {
+                        up_idle.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                }
                 Err(_) => break,
             }
         }
-        // client parti ou charon injoignable : la lecture TCP de l'autre fil cesse
+        // client parti, inactivité ou charon injoignable : la lecture TCP de
+        // l'autre fil cesse
         let _ = up_tcp.shutdown(std::net::Shutdown::Both);
     });
 
@@ -120,13 +361,21 @@ fn session(mut tcp: TcpStream, charon: SocketAddr, source: IpAddr) -> io::Result
                 if let Err(e) = udp.send(&frame) {
                     break Err(e);
                 }
+                activity.touch();
+                counters.to_charon.fetch_add(1, Ordering::Relaxed);
+                counters
+                    .bytes_to_charon
+                    .fetch_add(frame.len() as u64, Ordering::Relaxed);
             }
-            Ok(None) => break Ok(()),
+            Ok(None) => break Ok("fermée par le client".to_string()),
             Err(e) => break Err(e),
         }
     };
     let _ = tcp.shutdown(std::net::Shutdown::Both);
     stop.store(true, Ordering::SeqCst);
     let _ = upstream.join();
-    result
+    if idle_hit.load(Ordering::SeqCst) {
+        return Ok((local, format!("inactive depuis {} s", idle.as_secs())));
+    }
+    result.map(|end| (local, end)).map_err(|e| (local, e))
 }

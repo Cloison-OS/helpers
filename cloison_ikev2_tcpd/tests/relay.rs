@@ -5,7 +5,10 @@
 // IKE (marqueur non-ESP) et ESP traversent intacts, dans les deux sens, et que les
 // keepalives NAT-T ne sont pas relayés.
 
-use std::net::{IpAddr, Ipv4Addr, TcpListener, UdpSocket};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+
+use cloison_ikev2_tcpd::server::Config;
 use std::thread;
 use std::time::Duration;
 
@@ -29,7 +32,9 @@ fn client_server_round_trip() {
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let tcp_addr = listener.local_addr().unwrap();
-    thread::spawn(move || cloison_ikev2_tcpd::server::serve(listener, gw_addr, SOURCE, 8));
+    thread::spawn(move || {
+        cloison_ikev2_tcpd::server::serve(listener, Config::new(gw_addr, SOURCE))
+    });
 
     let relay_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
     let relay_addr = relay_udp.local_addr().unwrap();
@@ -67,18 +72,20 @@ fn source_must_differ_from_charon() {
 /// Le faux charon vérifie aussi l'adresse source des datagrammes relayés.
 #[test]
 fn session_slot_released_after_close() {
-    use std::io::Write;
     let gw_charon = UdpSocket::bind("127.0.0.1:0").unwrap();
     let gw_addr = gw_charon.local_addr().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let tcp_addr = listener.local_addr().unwrap();
-    thread::spawn(move || cloison_ikev2_tcpd::server::serve(listener, gw_addr, SOURCE, 1));
+    let mut cfg = Config::new(gw_addr, SOURCE);
+    cfg.max_conns = 1;
+    cfg.max_per_origin = 1;
+    thread::spawn(move || cloison_ikev2_tcpd::server::serve(listener, cfg));
     gw_charon
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let mut buf = [0u8; 64];
     for i in 0..2u8 {
-        let mut t = std::net::TcpStream::connect(tcp_addr).unwrap();
+        let mut t = TcpStream::connect(tcp_addr).unwrap();
         t.write_all(b"IKETCP").unwrap();
         t.write_all(&[0, 3, i]).unwrap();
         let (n, from) = gw_charon
@@ -89,4 +96,112 @@ fn session_slot_released_after_close() {
         drop(t);
         thread::sleep(Duration::from_millis(300));
     }
+}
+
+/// Démarre un relais serveur vers un faux charon muet ; rend l'adresse TCP et le faux charon.
+fn start(cfg: impl FnOnce(SocketAddr) -> Config) -> (SocketAddr, UdpSocket) {
+    let gw_charon = UdpSocket::bind("127.0.0.1:0").unwrap();
+    gw_charon
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let cfg = cfg(gw_charon.local_addr().unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_addr = listener.local_addr().unwrap();
+    thread::spawn(move || cloison_ikev2_tcpd::server::serve(listener, cfg));
+    (tcp_addr, gw_charon)
+}
+
+/// Ouvre une session et y envoie une trame d'un octet.
+fn open(tcp_addr: SocketAddr, byte: u8) -> TcpStream {
+    let mut t = TcpStream::connect(tcp_addr).unwrap();
+    t.write_all(b"IKETCP").unwrap();
+    t.write_all(&[0, 3, byte]).unwrap();
+    t
+}
+
+/// La connexion est-elle fermée par le relais dans le délai ?
+fn closed_within(t: &mut TcpStream, d: Duration) -> bool {
+    t.set_read_timeout(Some(d)).unwrap();
+    let mut b = [0u8; 16];
+    match t.read(&mut b) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) => !matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+    }
+}
+
+/// Plafond par origine : la deuxième session simultanée de la même adresse est refusée,
+/// alors qu'il reste des places au total.
+#[test]
+fn per_origin_limit() {
+    let (tcp_addr, gw_charon) = start(|c| {
+        let mut cfg = Config::new(c, SOURCE);
+        cfg.max_conns = 8;
+        cfg.max_per_origin = 1;
+        cfg
+    });
+    let mut buf = [0u8; 64];
+    let _first = open(tcp_addr, 1);
+    let (n, _) = gw_charon.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..n], &[1]);
+    let mut second = open(tcp_addr, 2);
+    assert!(closed_within(&mut second, Duration::from_secs(2)));
+    gw_charon
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    assert!(
+        gw_charon.recv_from(&mut buf).is_err(),
+        "seconde session relayée"
+    );
+}
+
+/// Une session sans trame dans un sens ni dans l'autre est close après le délai.
+#[test]
+fn idle_session_closed() {
+    let (tcp_addr, gw_charon) = start(|c| {
+        let mut cfg = Config::new(c, SOURCE);
+        cfg.idle = Duration::from_secs(1);
+        cfg
+    });
+    let mut buf = [0u8; 64];
+    let mut t = open(tcp_addr, 7);
+    gw_charon.recv_from(&mut buf).unwrap();
+    let opened = std::time::Instant::now();
+    assert!(closed_within(&mut t, Duration::from_secs(4)));
+    assert!(
+        opened.elapsed() >= Duration::from_millis(700),
+        "close trop tôt"
+    );
+}
+
+/// Une connexion qui n'envoie pas de préambule ne garde pas sa place.
+#[test]
+fn silent_connection_released() {
+    let (tcp_addr, gw_charon) = start(|c| {
+        let mut cfg = Config::new(c, SOURCE);
+        cfg.max_conns = 1;
+        cfg.max_per_origin = 1;
+        cfg
+    });
+    let mut silent = TcpStream::connect(tcp_addr).unwrap();
+    let start = std::time::Instant::now();
+    assert!(closed_within(&mut silent, Duration::from_secs(15)));
+    assert!(start.elapsed() >= Duration::from_secs(9));
+    let mut buf = [0u8; 64];
+    let _t = open(tcp_addr, 9);
+    let (n, _) = gw_charon.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..n], &[9]);
+}
+
+#[test]
+fn origin_key_groups_ipv6_by_64() {
+    use cloison_ikev2_tcpd::server::origin_key;
+    let k = |a: &str| origin_key(a.parse().unwrap());
+    assert_eq!(k("2001:db8:1:2::1"), k("2001:db8:1:2:ffff::9"));
+    assert_ne!(k("2001:db8:1:2::1"), k("2001:db8:1:3::1"));
+    assert_eq!(k("::ffff:192.0.2.7"), k("192.0.2.7"));
+    assert_ne!(k("192.0.2.7"), k("192.0.2.8"));
 }

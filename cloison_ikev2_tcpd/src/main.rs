@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 //
 //   cloison-ikev2-tcpd client --listen 127.0.0.1:14500 --gateway vpn.example.org
-//   cloison-ikev2-tcpd server --listen 0.0.0.0 --charon 127.0.0.1:4500 --source 127.0.0.2 [--max-conns 256]
+//   cloison-ikev2-tcpd server --listen 0.0.0.0 --charon 127.0.0.1:4500 --source 127.0.0.2 [--max-conns 256] [--max-per-origin 8] [--idle 120]
 //
 // --source : adresse d'où le serveur parle à charon, distincte de celle de charon
 // (voir server.rs) ; sur la passerelle, un alias de lo0.
@@ -72,15 +72,23 @@ fn run(args: &[String]) -> Result<(), String> {
                 .map_err(|_| "--source : adresse IP invalide".to_string())?;
             cloison_ikev2_tcpd::server::check_source(source, charon)
                 .map_err(|e| format!("--source {source} : {e}"))?;
-            let max = arg(args, "--max-conns")
-                .map(|v| v.parse().unwrap_or(0))
-                .unwrap_or(256);
-            if max == 0 || max > 4096 {
-                return Err("--max-conns hors de [1, 4096]".into());
-            }
+            let mut cfg = cloison_ikev2_tcpd::server::Config::new(charon, source);
+            let num = |name: &str, default: u64| -> Result<u64, String> {
+                arg(args, name).map_or(Ok(default), |v| {
+                    v.parse()
+                        .map_err(|_| format!("{name} : nombre invalide « {v} »"))
+                })
+            };
+            cfg.max_conns = num("--max-conns", cfg.max_conns as u64)? as usize;
+            cfg.max_per_origin = num("--max-per-origin", cfg.max_per_origin as u64)? as usize;
+            cfg.idle = std::time::Duration::from_secs(num("--idle", cfg.idle.as_secs())?);
+            cfg.check().map_err(|e| e.to_string())?;
             let l = TcpListener::bind(listen).map_err(|e| format!("écoute {listen} : {e}"))?;
-            eprintln!("cloison-ikev2-tcpd: serveur, TCP {listen} -> UDP {charon} depuis {source}");
-            cloison_ikev2_tcpd::server::serve(l, charon, source, max).map_err(|e| e.to_string())
+            eprintln!(
+                "cloison-ikev2-tcpd: serveur, TCP {listen} -> UDP {charon} depuis {source}, {} sessions dont {} par origine, inactivité {} s",
+                cfg.max_conns, cfg.max_per_origin, cfg.idle.as_secs()
+            );
+            cloison_ikev2_tcpd::server::serve(l, cfg).map_err(|e| e.to_string())
         }
         _ => Err("usage : cloison-ikev2-tcpd client|server ...".into()),
     }
