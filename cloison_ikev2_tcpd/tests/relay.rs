@@ -111,11 +111,12 @@ fn start(cfg: impl FnOnce(SocketAddr) -> Config) -> (SocketAddr, UdpSocket) {
     (tcp_addr, gw_charon)
 }
 
-/// Ouvre une session et y envoie une trame d'un octet.
+/// Ouvre une session et y envoie une trame d'un octet. Une connexion refusée par un
+/// plafond peut être fermée par le relais avant l'écriture (« broken pipe ») : l'échec
+/// d'écriture est donc ignoré, et c'est au test de vérifier la suite.
 fn open(tcp_addr: SocketAddr, byte: u8) -> TcpStream {
     let mut t = TcpStream::connect(tcp_addr).unwrap();
-    t.write_all(b"IKETCP").unwrap();
-    t.write_all(&[0, 3, byte]).unwrap();
+    let _ = t.write_all(b"IKETCP").and_then(|_| t.write_all(&[0, 3, byte]));
     t
 }
 
