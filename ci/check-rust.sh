@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: BSD-2-Clause
 #
 # Contrôles des helpers en Rust (CI Linux et poste de développement) : format,
-# clippy sans avertissement, tests, aucune dépendance externe, compilation pour
-# Windows (client nomade, ADR-0033), protections des binaires ELF et PE.
+# clippy sans avertissement (cibles Linux et FreeBSD), tests, aucune dépendance
+# externe, compilation pour Windows (client nomade, ADR-0033), protections des
+# binaires ELF et PE.
 # Chaîne figée par rust-toolchain.toml dans chaque crate.
 # Prérequis : rustup, binutils, MinGW-w64 (gcc-mingw-w64-x86-64).
 # Usage : sh ci/check-rust.sh (depuis la racine du dépôt).
@@ -26,6 +27,11 @@ for d in */; do
 	echo "== $d : clippy"
 	(cd "$d" && cargo clippy --locked --all-targets -- -D warnings) ||
 		err "$d : avertissements clippy"
+
+	# Code propre à FreeBSD (Capsicum) : vérifié sans éditeur de liens FreeBSD.
+	echo "== $d : clippy (cible FreeBSD)"
+	(cd "$d" && cargo clippy --locked --all-targets --target x86_64-unknown-freebsd -- -D warnings) ||
+		err "$d : avertissements clippy (cible FreeBSD)"
 
 	echo "== $d : tests"
 	(cd "$d" && cargo test --locked) || err "$d : tests"
