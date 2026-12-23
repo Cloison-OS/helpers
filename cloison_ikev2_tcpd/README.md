@@ -4,7 +4,8 @@ Relais IKEv2 et ESP sur TCP (**RFC 9329**, qui remplace la RFC 8229) de CloisonO
 
 ```
 cloison-ikev2-tcpd client --listen 127.0.0.1:14500 --gateway vpn.example.org
-cloison-ikev2-tcpd server --listen 0.0.0.0 --charon 127.0.0.1:4500 --source 127.0.0.2 [--max-conns 256]
+cloison-ikev2-tcpd server --listen 0.0.0.0 --charon 127.0.0.1:4500 --source 127.0.0.2 \
+    [--max-conns 256] [--max-per-origin 8] [--idle 120]
 ```
 
 **Ports TCP par défaut**, quand aucun port n'est donné :
@@ -37,9 +38,30 @@ encap = yes
 En mode TCP, le client n'occupe ainsi ni UDP 500 ni UDP 4500, et n'entre pas en conflit avec le service IKE de Windows (IKEEXT).
 
 ## Mode serveur
-**Minimal**, pour les essais du mode client : une connexion TCP, une socket UDP locale vers charon (un port source par session), un plafond de connexions. Le relais de la passerelle durci, c'est-à-dire sans privilège, avec Capsicum, des limites par origine et un journal, est l'objet de [helpers#5](https://github.com/Cloison-OS/helpers/issues/5).
+Le relais de la passerelle ([helpers#5](https://github.com/Cloison-OS/helpers/issues/5)). Pour chaque connexion TCP, il ouvre une socket UDP locale vers charon, avec son propre port source : charon distingue ainsi les sessions.
 
-Une session se termine dès que le client ferme la connexion TCP, et sa place est alors libérée.
+### Limites
+| Option | Défaut | Effet |
+|---|---|---|
+| `--max-conns` | 256 | sessions simultanées, toutes origines confondues (1 à 4096) |
+| `--max-per-origin` | 8 | sessions simultanées d'une même origine : adresse IPv4, ou préfixe /64 pour IPv6 |
+| `--idle` | 120 s | fermeture d'une session sans trame complète dans un sens ni dans l'autre, soit quatre périodes de la DPD de 30 s des profils CloisonOS |
+
+D'autres délais fixes s'appliquent :
+- 10 s pour recevoir le préambule `IKETCP` ;
+- 10 s par écriture vers un client qui ne lit plus.
+
+Une connexion au-delà d'un plafond est fermée aussitôt. Une session close rend sa place.
+
+### Journal
+Le relais écrit sur la sortie d'erreur, que `daemon -S` envoie à syslog. Chaque session a deux lignes, à l'ouverture et à la fermeture. Ces lignes relient l'adresse réelle du client au port local vu par charon, et permettent de rattacher les lignes de charon, `127.0.0.2[port]`, à ce client :
+
+```
+session 1 ouverte : client 203.0.113.7:60036, charon vu depuis 127.0.0.2:49736
+session 1 close : client 203.0.113.7:60036, charon vu depuis 127.0.0.2:49736, 4 s, 12 trames (2329 o) vers charon, 12 trames (2339 o) vers le client, fermée par le client
+```
+
+Les refus dus aux plafonds sont résumés en une ligne au plus toutes les 10 s, pour qu'une avalanche de connexions ne noie pas syslog.
 
 ### Adresse source vers charon (`--source`, obligatoire)
 Le relais serveur parle à charon depuis l'adresse donnée par `--source`. Elle **doit différer de l'adresse de charon**, et le relais refuse de démarrer sinon. Si la source était `127.0.0.1` comme charon, les deux SA ESP d'un client porteraient les mêmes adresses. La SAD du noyau ne distinguerait plus le sens entrant du sens sortant. Sous FreeBSD 15, les réponses partent alors chiffrées avec le SA entrant, et le client les rejette.
@@ -61,3 +83,12 @@ Ces deux constats viennent du banc client Windows (VM Hyper-V face à `ike0`).
 `cargo test` lance :
 - les tests du cadrage : encodage, limites, trames invalides, préambule, keepalive ;
 - un test de bout en bout en local : faux charon client, relais client, TCP, relais serveur, faux charon passerelle, dans les deux sens.
+- les tests du relais serveur :
+  - source distincte de charon ;
+  - place libérée après fermeture ;
+  - plafond par origine ;
+  - regroupement IPv6 par /64 ;
+  - fermeture après inactivité ;
+  - connexion sans préambule.
+
+Le relais serveur parle à charon depuis `127.0.0.2`. Sous Linux, tout `127.0.0.0/8` est local et les tests passent tels quels. Sous FreeBSD, il faut d'abord l'alias : `ifconfig lo0 alias 127.0.0.2/32`.
