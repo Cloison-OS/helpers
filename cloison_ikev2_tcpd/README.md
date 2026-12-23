@@ -90,6 +90,26 @@ ifconfig_lo0="inet 127.0.0.1/8 -rxcsum -txcsum -rxcsum6 -txcsum6"
 
 Ces deux constats viennent du banc client Windows (VM Hyper-V face à `ike0`).
 
+## Mesures (banc client Windows, 2026-12-23)
+- **Banc** : une VM Windows 11 sous Hyper-V (8 processeurs logiques) face à `ike0` (FreeBSD 15.2, QEMU, 2 processeurs), par le relais de port Windows et la redirection de QEMU en mode utilisateur.
+- **Tunnel** : IKEv2 sur TCP, AES-GCM-256.
+- **Méthode** : 64 Mo envoyés par `nc` sur `ike0`, depuis ou vers une connexion TCP de la VM dans le tunnel. La latence est relevée par `ping` vers `192.168.99.1`.
+
+| Mesure | Résultat |
+|---|---|
+| chemin brut, sans tunnel (même redirection, réception) | 364 Mbit/s |
+| tunnel, réception (`ike0` → VM) | 77 Mbit/s |
+| tunnel, envoi (VM → `ike0`) | 114 Mbit/s |
+| latence au repos | 3,2 ms en moyenne (2 à 5 ms) |
+| latence pendant une réception | 4,3 ms en moyenne (au plus 16 ms) |
+
+- **Lecture tamponnée** du flux TCP, 64 Kio, dans les deux modes. Une trame demandait auparavant deux appels système, l'en-tête puis le contenu. L'envoi passe ainsi de 90 à 114 Mbit/s, et la réception de 69 à 77 Mbit/s.
+- **Goulot du sens descendant : charon côté client.**
+  - Pendant une réception de 7 s, `charon-svc` consomme 8,3 s de CPU, soit plus d'un cœur : il déchiffre l'ESP en espace utilisateur (libipsec) avant de l'écrire dans Wintun.
+  - Le relais client consomme 3,3 s de CPU, soit environ la moitié d'un cœur.
+  - Le relais serveur consomme 4,2 s de CPU pour un aller-retour de 220 Mo. C'est surtout du temps système : un appel par datagramme et par trame.
+- **Gains possibles**, hors relais : le chiffrement côté Windows (libipsec, multi-fil), puis le chemin réseau du banc lui-même.
+
 ## Tests
 `cargo test` lance :
 - les tests du cadrage : encodage, limites, trames invalides, préambule, keepalive ;
@@ -103,5 +123,13 @@ Ces deux constats viennent du banc client Windows (VM Hyper-V face à `ike0`).
   - connexion sans préambule ;
   - aucun reste d'une session précédente transmis au client suivant ;
   - le binaire lui-même : démarrage, mode capacité sous FreeBSD, sessions successives sur la réserve.
+
+- des tests aléatoires (`tests/random.rs`), sans dépendance : un générateur xorshift64* à graine fixe, donc reproductibles à chaque CI.
+  - Trames aléatoires mises bout à bout et relues par morceaux, comme des segments TCP.
+  - Octets quelconques : jamais de panique, ni de trame vide ou trop longue, ni de lecture au-delà de la trame annoncée.
+  - Préambules altérés.
+  - Flux quelconques envoyés au relais serveur : seules les trames valides sont relayées, et le relais sert encore une session ensuite.
+
+  Pour un essai plus long : `CLOISON_RANDOM_SEED=1234 CLOISON_RANDOM_ITERS=200000 cargo test --release --test random`.
 
 Le relais serveur parle à charon depuis `127.0.0.2`. Sous Linux, tout `127.0.0.0/8` est local et les tests passent tels quels. Sous FreeBSD, il faut d'abord l'alias : `ifconfig lo0 alias 127.0.0.2/32`.
