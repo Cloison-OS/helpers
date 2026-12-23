@@ -17,7 +17,7 @@
 // préambule, délai d'inactivité (aucune trame complète dans un sens ni dans l'autre),
 // délai d'écriture vers un client qui ne lit plus.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -116,7 +116,7 @@ pub fn origin_key(ip: IpAddr) -> IpAddr {
 /// Places occupées, au total et par origine.
 struct Slots {
     total: usize,
-    per_origin: HashMap<IpAddr, usize>,
+    per_origin: BTreeMap<IpAddr, usize>,
 }
 
 /// Une place réservée ; rendue en sortant de portée.
@@ -199,7 +199,7 @@ pub fn serve(listener: TcpListener, cfg: Config) -> io::Result<()> {
     let cfg = Arc::new(cfg);
     let slots = Arc::new(Mutex::new(Slots {
         total: 0,
-        per_origin: HashMap::new(),
+        per_origin: BTreeMap::new(),
     }));
     let mut refusals = RefusalLog {
         last: None,
