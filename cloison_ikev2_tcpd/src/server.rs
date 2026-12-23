@@ -37,6 +37,8 @@ use crate::{read_frame, read_preamble, write_frame};
 
 /// Délai de réception du préambule.
 pub const PREAMBLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Tampon de lecture du flux TCP du client.
+const READ_BUFFER: usize = 64 * 1024;
 /// Délai d'écriture vers le client : au-delà, la session est close.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Délai d'inactivité par défaut : quatre fois la DPD (30 s) des profils CloisonOS.
@@ -413,7 +415,7 @@ fn relay(
 
 fn relay_with(
     id: u64,
-    mut tcp: TcpStream,
+    tcp: TcpStream,
     udp: &UdpSocket,
     local: Option<SocketAddr>,
     cfg: &Config,
@@ -476,9 +478,12 @@ fn relay_with(
         let _ = up_tcp.shutdown(std::net::Shutdown::Both);
     });
 
-    // client → charon
+    // client → charon. Lecture tamponnée : une trame demande sinon deux appels
+    // système (en-tête, puis contenu).
+    let mut reader =
+        io::BufReader::with_capacity(READ_BUFFER, tcp.try_clone().map_err(|e| (local, e))?);
     let result = loop {
-        match read_frame(&mut tcp) {
+        match read_frame(&mut reader) {
             Ok(Some(frame)) => {
                 if let Err(e) = udp.send(&frame) {
                     break Err(e);

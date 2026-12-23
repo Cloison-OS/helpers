@@ -75,7 +75,9 @@ fn connect(gateway: SocketAddr) -> io::Result<TcpStream> {
 }
 
 /// Passerelle → charon : chaque trame redevient un datagramme.
-fn downstream(mut tcp: TcpStream, udp: UdpSocket, shared: Arc<Mutex<Shared>>) {
+fn downstream(tcp: TcpStream, udp: UdpSocket, shared: Arc<Mutex<Shared>>) {
+    // lecture tamponnée : une trame demande sinon deux appels système
+    let mut tcp = io::BufReader::with_capacity(64 * 1024, tcp);
     loop {
         match read_frame(&mut tcp) {
             Ok(Some(frame)) => {
@@ -99,8 +101,8 @@ fn downstream(mut tcp: TcpStream, udp: UdpSocket, shared: Arc<Mutex<Shared>>) {
     let mut st = shared.lock().unwrap();
     // Ne libère que si c'est encore cette connexion (une nouvelle a pu être ouverte).
     if let Some(cur) = &st.tcp {
-        if cur.peer_addr().ok() == tcp.peer_addr().ok()
-            && cur.local_addr().ok() == tcp.local_addr().ok()
+        if cur.peer_addr().ok() == tcp.get_ref().peer_addr().ok()
+            && cur.local_addr().ok() == tcp.get_ref().local_addr().ok()
         {
             st.tcp = None;
         }
