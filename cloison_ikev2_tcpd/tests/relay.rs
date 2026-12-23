@@ -116,7 +116,9 @@ fn start(cfg: impl FnOnce(SocketAddr) -> Config) -> (SocketAddr, UdpSocket) {
 /// d'écriture est donc ignoré, et c'est au test de vérifier la suite.
 fn open(tcp_addr: SocketAddr, byte: u8) -> TcpStream {
     let mut t = TcpStream::connect(tcp_addr).unwrap();
-    let _ = t.write_all(b"IKETCP").and_then(|_| t.write_all(&[0, 3, byte]));
+    let _ = t
+        .write_all(b"IKETCP")
+        .and_then(|_| t.write_all(&[0, 3, byte]));
     t
 }
 
