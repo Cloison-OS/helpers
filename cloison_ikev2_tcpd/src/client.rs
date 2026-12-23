@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use crate::{is_nat_keepalive, read_frame, write_frame, PREAMBLE};
+use crate::{is_nat_keepalive, read_frame, Burst, FrameBatch, PREAMBLE};
 
 /// Délai d'établissement de la connexion TCP.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -40,21 +40,53 @@ pub fn serve(udp: UdpSocket, gateway: SocketAddr) -> io::Result<()> {
     let mut conn: Option<(u64, TcpStream)> = None;
     let mut last_id: u64 = 0;
     let mut charon: Option<SocketAddr> = None;
-    let mut buf = vec![0u8; 65536];
+    // Les datagrammes déjà reçus par le noyau partent en une seule écriture TCP : le
+    // lot ne retient rien, il ne prend que ce qui est là (voir `Burst`).
+    let mut batch = FrameBatch::new();
+    let mut burst = Burst::new();
     loop {
-        let (n, from) = udp.recv_from(&mut buf)?;
-        if !from.ip().is_loopback() {
-            eprintln!("cloison-ikev2-tcpd: datagramme refusé de {from} (boucle locale seulement)");
-            continue;
+        // en rafale, tant que le noyau rend des datagrammes, le lot grossit
+        let mut more = burst.active();
+        match udp.recv_from(batch.slot()) {
+            Ok((_, from)) if !from.ip().is_loopback() => {
+                eprintln!(
+                    "cloison-ikev2-tcpd: datagramme refusé de {from} (boucle locale seulement)"
+                );
+            }
+            Ok((n, _)) if n == 0 || is_nat_keepalive(batch.pending(n)) => {}
+            Ok((n, from)) => {
+                if charon != Some(from) {
+                    charon = Some(from);
+                    *shared.charon.lock().unwrap_or_else(|e| e.into_inner()) = charon;
+                    shared.charon_version.fetch_add(1, Ordering::Release);
+                }
+                if let Err(e) = batch.push(n) {
+                    // datagramme qu'aucune trame ne peut porter : comme pour un
+                    // échec d'envoi, la connexion est fermée
+                    eprintln!("cloison-ikev2-tcpd: envoi vers {gateway} : {e}");
+                    if let Some((_, tcp)) = conn.take() {
+                        let _ = tcp.shutdown(Shutdown::Both);
+                    }
+                    batch.clear();
+                    burst.leave(&udp)?;
+                    continue;
+                }
+                if !burst.active() {
+                    burst.arrival(&udp)?;
+                    more = burst.active();
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && burst.active() => {
+                // plus rien en attente : le lot part ; vide, retour à l'attente bloquante
+                more = false;
+                if batch.is_empty() {
+                    burst.leave(&udp)?;
+                }
+            }
+            Err(e) => return Err(e),
         }
-        let datagram = &buf[..n];
-        if n == 0 || is_nat_keepalive(datagram) {
-            continue;
-        }
-        if charon != Some(from) {
-            charon = Some(from);
-            *shared.charon.lock().unwrap_or_else(|e| e.into_inner()) = charon;
-            shared.charon_version.fetch_add(1, Ordering::Release);
+        if batch.is_empty() || (more && !batch.is_full()) {
+            continue; // rien à envoyer, ou d'autres datagrammes sont peut-être déjà là
         }
         // connexion dont le fil descendant a constaté la fin : elle est fermée ici
         if conn
@@ -76,18 +108,21 @@ pub fn serve(udp: UdpSocket, gateway: SocketAddr) -> io::Result<()> {
                 }
                 Err(e) => {
                     eprintln!("cloison-ikev2-tcpd: connexion à {gateway} impossible : {e}");
-                    continue;
                 }
             }
         }
-        let Some((_, tcp)) = conn.as_mut() else {
-            continue;
-        };
-        if let Err(e) = write_frame(tcp, datagram) {
-            eprintln!("cloison-ikev2-tcpd: envoi vers {gateway} : {e}");
-            let _ = tcp.shutdown(Shutdown::Both);
-            conn = None;
+        if let Some((_, tcp)) = conn.as_mut() {
+            if let Err(e) = tcp.write_all(batch.bytes()) {
+                eprintln!("cloison-ikev2-tcpd: envoi vers {gateway} : {e}");
+                let _ = tcp.shutdown(Shutdown::Both);
+                conn = None;
+            }
         }
+        // un seul datagramme : la rafale est finie
+        if batch.frames() == 1 {
+            burst.leave(&udp)?;
+        }
+        batch.clear();
     }
 }
 
@@ -116,8 +151,12 @@ fn downstream(id: u64, tcp: TcpStream, udp: UdpSocket, shared: Arc<Shared>) {
                     );
                 }
                 if let Some(addr) = charon.1 {
-                    if let Err(e) = udp.send_to(&frame, addr) {
-                        eprintln!("cloison-ikev2-tcpd: envoi vers charon : {e}");
+                    match udp.send_to(&frame, addr) {
+                        Ok(_) => {}
+                        // socket en rafale dans l'autre sens (mode non bloquant
+                        // partagé) et tampon d'envoi plein : datagramme perdu
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(e) => eprintln!("cloison-ikev2-tcpd: envoi vers charon : {e}"),
                     }
                 }
             }

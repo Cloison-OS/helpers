@@ -15,6 +15,8 @@
 #![deny(unsafe_code)]
 
 use std::io::{self, Read, Write};
+use std::net::UdpSocket;
+use std::time::{Duration, Instant};
 
 pub mod client;
 pub mod sandbox;
@@ -74,6 +76,155 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(payload))
 }
 
+/// Taille visée d'un lot de trames : au-delà, le lot est écrit avant de recevoir
+/// d'autres datagrammes.
+pub const BATCH_TARGET: usize = 64 * 1024;
+
+/// Place offerte à la réception d'un datagramme : aucun datagramme UDP n'est plus long.
+const DATAGRAM_SLOT: usize = 65536;
+
+/// Lot de trames à écrire d'un seul appel : les datagrammes sont reçus directement à
+/// leur place dans le tampon, après l'en-tête de leur trame, sans allocation ni copie.
+///
+/// Le lot ne retient rien : l'appelant n'y ajoute que les datagrammes déjà reçus par
+/// le noyau (lecture non bloquante), puis l'écrit aussitôt.
+pub struct FrameBatch {
+    buf: Vec<u8>,
+    len: usize,
+    frames: usize,
+}
+
+impl Default for FrameBatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FrameBatch {
+    /// Lot vide. Le tampon garde toujours la place d'un datagramme de taille maximale
+    /// tant que le lot n'est pas plein.
+    pub fn new() -> FrameBatch {
+        FrameBatch {
+            buf: vec![0u8; BATCH_TARGET + 2 + DATAGRAM_SLOT],
+            len: 0,
+            frames: 0,
+        }
+    }
+
+    /// Où recevoir le prochain datagramme. À n'utiliser que si le lot n'est pas plein.
+    pub fn slot(&mut self) -> &mut [u8] {
+        let start = (self.len + 2).min(self.buf.len());
+        let end = (start + DATAGRAM_SLOT).min(self.buf.len());
+        &mut self.buf[start..end]
+    }
+
+    /// Ajoute au lot le datagramme de `n` octets reçu dans [`slot`](Self::slot).
+    /// Mêmes limites qu'[`encode`] : ni vide, ni plus long que [`MAX_PAYLOAD`].
+    pub fn push(&mut self, n: usize) -> io::Result<()> {
+        if n == 0 || n > MAX_PAYLOAD || self.is_full() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "taille de trame hors limites",
+            ));
+        }
+        let frame = (n + 2) as u16;
+        self.buf[self.len..self.len + 2].copy_from_slice(&frame.to_be_bytes());
+        self.len += n + 2;
+        self.frames += 1;
+        Ok(())
+    }
+
+    /// Le dernier datagramme reçu dans [`slot`](Self::slot), avant [`push`](Self::push).
+    pub fn pending(&self, n: usize) -> &[u8] {
+        let start = (self.len + 2).min(self.buf.len());
+        &self.buf[start..(start + n).min(self.buf.len())]
+    }
+
+    /// Le lot a atteint sa taille visée : il faut l'écrire avant de recevoir encore.
+    pub fn is_full(&self) -> bool {
+        self.len >= BATCH_TARGET
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.frames == 0
+    }
+
+    /// Nombre de trames du lot.
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+
+    /// Octets de contenu du lot, en-têtes de trame non compris.
+    pub fn payload_len(&self) -> usize {
+        self.len - 2 * self.frames
+    }
+
+    /// Les trames, bout à bout, prêtes à écrire.
+    pub fn bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    /// Vide le lot (après écriture, ou pour l'abandonner).
+    pub fn clear(&mut self) {
+        self.len = 0;
+        self.frames = 0;
+    }
+}
+
+/// Écart entre deux datagrammes sous lequel une rafale est présumée.
+pub const BURST_GAP: Duration = Duration::from_millis(1);
+
+/// Réception UDP par rafales, avec la bibliothèque standard seule.
+///
+/// Le premier datagramme d'un lot est toujours attendu en mode bloquant. S'il suit le
+/// précédent de moins de [`BURST_GAP`], la socket passe en mode non bloquant pour
+/// prendre ce que le noyau a déjà reçu, sans jamais attendre un datagramme à venir ;
+/// elle revient au mode bloquant dès qu'il n'y a plus rien. Un datagramme isolé (IKE,
+/// trafic clairsemé) ne coûte ainsi aucun appel système de plus.
+///
+/// Le mode non bloquant vaut pour tous les descripteurs de la même socket : un envoi
+/// fait par un autre fil pendant une rafale peut donc rendre `WouldBlock`, que
+/// l'appelant traite comme la perte du datagramme.
+#[derive(Default)]
+pub struct Burst {
+    active: bool,
+    last: Option<Instant>,
+}
+
+impl Burst {
+    pub fn new() -> Burst {
+        Burst::default()
+    }
+
+    /// La socket est en mode non bloquant.
+    pub fn active(&self) -> bool {
+        self.active
+    }
+
+    /// Un datagramme vient d'être reçu après une attente bloquante : entre en rafale
+    /// s'il suit de près le précédent.
+    pub fn arrival(&mut self, udp: &UdpSocket) -> io::Result<()> {
+        let now = Instant::now();
+        let close = self.last.is_some_and(|t| now.duration_since(t) < BURST_GAP);
+        self.last = Some(now);
+        if close {
+            udp.set_nonblocking(true)?;
+            self.active = true;
+        }
+        Ok(())
+    }
+
+    /// Fin de rafale : retour au mode bloquant.
+    pub fn leave(&mut self, udp: &UdpSocket) -> io::Result<()> {
+        if self.active {
+            udp.set_nonblocking(false)?;
+            self.active = false;
+            self.last = Some(Instant::now());
+        }
+        Ok(())
+    }
+}
+
 /// Lit et vérifie le préambule « IKETCP ».
 pub fn read_preamble<R: Read>(r: &mut R) -> io::Result<()> {
     let mut buf = [0u8; 6];
@@ -125,6 +276,45 @@ mod tests {
         assert!(read_frame(&mut Cursor::new(vec![0])).is_err());
         // fin de flux propre
         assert!(read_frame(&mut Cursor::new(Vec::new())).unwrap().is_none());
+    }
+
+    #[test]
+    fn frame_batch_is_frames_end_to_end() {
+        let mut batch = FrameBatch::new();
+        assert!(batch.is_empty());
+        let payloads = [&[1u8, 2, 3][..], &[9u8; 1400], &[0xFF]];
+        let mut expected = Vec::new();
+        for p in payloads {
+            batch.slot()[..p.len()].copy_from_slice(p);
+            assert_eq!(batch.pending(p.len()), p);
+            batch.push(p.len()).unwrap();
+            expected.extend(encode(p).unwrap());
+        }
+        assert_eq!(batch.bytes(), &expected[..]);
+        assert_eq!(batch.frames(), 3);
+        assert_eq!(batch.payload_len(), 1404);
+        batch.clear();
+        assert!(batch.is_empty() && batch.bytes().is_empty());
+    }
+
+    #[test]
+    fn frame_batch_limits() {
+        let mut batch = FrameBatch::new();
+        assert!(batch.push(0).is_err());
+        assert!(batch.push(MAX_PAYLOAD + 1).is_err());
+        assert!(batch.is_empty());
+        // tant que le lot n'est pas plein, la place d'un datagramme maximal reste
+        let mut frames = 0;
+        while !batch.is_full() {
+            assert_eq!(batch.slot().len(), 65536);
+            batch.push(MAX_PAYLOAD).unwrap();
+            frames += 1;
+        }
+        assert_eq!(batch.frames(), frames);
+        assert_eq!(batch.bytes().len(), frames * u16::MAX as usize);
+        // plein : plus rien n'entre avant l'écriture
+        assert!(batch.push(1).is_err());
+        assert_eq!(batch.frames(), frames);
     }
 
     #[test]
