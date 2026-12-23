@@ -13,11 +13,19 @@
 // les rejette. Sur la passerelle : alias 127.0.0.2/32 sur lo0, et
 // `--source 127.0.0.2`.
 //
+// Capsicum (FreeBSD) : le mode capacité interdit d'ouvrir ou de connecter une socket.
+// Toutes les sockets UDP vers charon sont donc ouvertes et connectées AVANT
+// `cap_enter` (`Server::new`), puis prêtées aux sessions : une réserve de
+// 2 × `max_conns`, rendue en fin de file, si bien qu'une socket rendue ne resert
+// qu'après toutes les autres. Ainsi un reste de la session précédente (ESP de SA
+// pas encore supprimés par charon) n'atteint pas aussitôt un nouveau client ; la
+// socket est en outre vidée avant d'être reprêtée.
+//
 // Limites : plafond global de sessions, plafond par adresse d'origine, délai du
 // préambule, délai d'inactivité (aucune trame complète dans un sens ni dans l'autre),
 // délai d'écriture vers un client qui ne lit plus.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -193,10 +201,104 @@ impl RefusalLog {
     }
 }
 
-/// Accepte les connexions et les relaie vers charon selon `cfg`.
+/// Réserve de sockets UDP ouvertes et connectées à charon.
+struct Pool {
+    free: Mutex<VecDeque<UdpSocket>>,
+}
+
+impl Pool {
+    fn open(cfg: &Config) -> io::Result<Pool> {
+        let mut free = VecDeque::with_capacity(2 * cfg.max_conns);
+        for _ in 0..2 * cfg.max_conns {
+            let udp = UdpSocket::bind(SocketAddr::new(cfg.source, 0))?;
+            udp.connect(cfg.charon)?;
+            udp.set_read_timeout(Some(STOP_POLL))?;
+            free.push_back(udp);
+        }
+        Ok(Pool {
+            free: Mutex::new(free),
+        })
+    }
+
+    /// Prête la socket la plus anciennement rendue, vidée de tout datagramme reçu
+    /// depuis (reste d'une session précédente).
+    fn take(&self) -> Option<UdpSocket> {
+        loop {
+            let udp = self
+                .free
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front()?;
+            if drain(&udp).is_ok() {
+                return Some(udp);
+            }
+            // socket inutilisable : écartée, la suivante est essayée
+        }
+    }
+
+    /// Rend une socket en fin de file.
+    fn give(&self, udp: UdpSocket) {
+        self.free
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(udp);
+    }
+}
+
+/// Vide une socket des datagrammes en attente, et de son erreur éventuelle
+/// (ECONNREFUSED après un ICMP « port injoignable »).
+fn drain(udp: &UdpSocket) -> io::Result<()> {
+    udp.set_nonblocking(true)?;
+    let mut buf = [0u8; 2048];
+    let mut errors = 0;
+    loop {
+        match udp.recv(&mut buf) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            // erreur en attente, relevée et effacée ; persistante, la socket est écartée
+            Err(e) => {
+                errors += 1;
+                if errors > 4 {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    udp.set_nonblocking(false)
+}
+
+/// Relais serveur prêt : écoute et sockets vers charon ouvertes. Entre `new` et
+/// `run`, le processus peut entrer en mode capacité (`sandbox::enter`).
+pub struct Server {
+    listener: TcpListener,
+    cfg: Arc<Config>,
+    pool: Arc<Pool>,
+}
+
+impl Server {
+    /// Vérifie `cfg` et ouvre la réserve de sockets vers charon.
+    pub fn new(listener: TcpListener, cfg: Config) -> io::Result<Server> {
+        cfg.check()?;
+        let pool = Arc::new(Pool::open(&cfg)?);
+        Ok(Server {
+            listener,
+            cfg: Arc::new(cfg),
+            pool,
+        })
+    }
+
+    /// Accepte les connexions et les relaie ; ne rend la main qu'en cas d'erreur.
+    pub fn run(self) -> io::Result<()> {
+        run(self.listener, self.cfg, self.pool)
+    }
+}
+
+/// Accepte les connexions et les relaie vers charon selon `cfg` (sans Capsicum).
 pub fn serve(listener: TcpListener, cfg: Config) -> io::Result<()> {
-    cfg.check()?;
-    let cfg = Arc::new(cfg);
+    Server::new(listener, cfg)?.run()
+}
+
+fn run(listener: TcpListener, cfg: Arc<Config>, pool: Arc<Pool>) -> io::Result<()> {
     let slots = Arc::new(Mutex::new(Slots {
         total: 0,
         per_origin: BTreeMap::new(),
@@ -225,10 +327,10 @@ pub fn serve(listener: TcpListener, cfg: Config) -> io::Result<()> {
         };
         next_id += 1;
         let id = next_id;
-        let cfg = Arc::clone(&cfg);
+        let (cfg, pool) = (Arc::clone(&cfg), Arc::clone(&pool));
         thread::spawn(move || {
             let _slot = slot;
-            session(id, tcp, peer, &cfg);
+            session(id, tcp, peer, &cfg, &pool);
         });
     }
     Ok(())
@@ -260,10 +362,10 @@ impl Activity {
     }
 }
 
-fn session(id: u64, tcp: TcpStream, peer: SocketAddr, cfg: &Config) {
+fn session(id: u64, tcp: TcpStream, peer: SocketAddr, cfg: &Config, pool: &Pool) {
     let start = Instant::now();
     let counters = Arc::new(Counters::default());
-    let (local, end) = match relay(id, &tcp, cfg, &counters) {
+    let (local, end) = match relay(id, &tcp, cfg, pool, &counters) {
         Ok((local, end)) => (local, end),
         Err((local, e)) => (local, format!("erreur : {e}")),
     };
@@ -280,7 +382,13 @@ fn session(id: u64, tcp: TcpStream, peer: SocketAddr, cfg: &Config) {
 
 type RelayResult = Result<(Option<SocketAddr>, String), (Option<SocketAddr>, io::Error)>;
 
-fn relay(id: u64, tcp: &TcpStream, cfg: &Config, counters: &Arc<Counters>) -> RelayResult {
+fn relay(
+    id: u64,
+    tcp: &TcpStream,
+    cfg: &Config,
+    pool: &Pool,
+    counters: &Arc<Counters>,
+) -> RelayResult {
     let mut tcp = tcp.try_clone().map_err(|e| (None, e))?;
     let setup = |tcp: &TcpStream| -> io::Result<()> {
         tcp.set_nodelay(true)?;
@@ -291,9 +399,26 @@ fn relay(id: u64, tcp: &TcpStream, cfg: &Config, counters: &Arc<Counters>) -> Re
     read_preamble(&mut tcp).map_err(|e| (None, e))?;
     tcp.set_read_timeout(None).map_err(|e| (None, e))?;
 
-    let udp = UdpSocket::bind(SocketAddr::new(cfg.source, 0)).map_err(|e| (None, e))?;
+    let udp = pool.take().ok_or_else(|| {
+        (
+            None,
+            io::Error::new(io::ErrorKind::OutOfMemory, "réserve de sockets épuisée"),
+        )
+    })?;
     let local = udp.local_addr().ok();
-    udp.connect(cfg.charon).map_err(|e| (local, e))?;
+    let result = relay_with(id, tcp, &udp, local, cfg, counters);
+    pool.give(udp);
+    result
+}
+
+fn relay_with(
+    id: u64,
+    mut tcp: TcpStream,
+    udp: &UdpSocket,
+    local: Option<SocketAddr>,
+    cfg: &Config,
+    counters: &Arc<Counters>,
+) -> RelayResult {
     if let (Some(l), Ok(p)) = (local, tcp.peer_addr()) {
         eprintln!("cloison-ikev2-tcpd: session {id} ouverte : client {p}, charon vu depuis {l}");
     }
@@ -309,9 +434,6 @@ fn relay(id: u64, tcp: &TcpStream, cfg: &Config, counters: &Arc<Counters>) -> Re
         last_ms: AtomicU64::new(0),
     });
     let up_udp = udp.try_clone().map_err(|e| (local, e))?;
-    up_udp
-        .set_read_timeout(Some(STOP_POLL))
-        .map_err(|e| (local, e))?;
     let mut up_tcp = tcp.try_clone().map_err(|e| (local, e))?;
     let (up_stop, up_idle, up_act, up_cnt) = (
         Arc::clone(&stop),

@@ -12,9 +12,12 @@
 // Le chiffrement ESP reste dans charon (libipsec) ou dans le noyau : le relais ne
 // voit aucune clé (ADR-0019, ADR-0033).
 
+#![deny(unsafe_code)]
+
 use std::io::{self, Read, Write};
 
 pub mod client;
+pub mod sandbox;
 pub mod server;
 
 /// Préambule d'un flux IKE sur TCP (RFC 9329, § 3.1).

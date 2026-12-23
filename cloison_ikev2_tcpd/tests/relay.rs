@@ -16,6 +16,14 @@ use std::time::Duration;
 /// 127.0.0.0/8 est local ; sous FreeBSD, il faut l'alias 127.0.0.2 sur lo0.
 const SOURCE: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
 
+/// Paramètres des tests : peu de places, donc une petite réserve de sockets (son
+/// ouverture est lente sous certains noyaux Linux, environ 10 ms par socket sous WSL).
+fn small(charon: SocketAddr) -> Config {
+    let mut cfg = Config::new(charon, SOURCE);
+    cfg.max_conns = 8;
+    cfg
+}
+
 #[test]
 fn client_server_round_trip() {
     // faux charon de la passerelle : renvoie chaque datagramme, préfixé de « R »
@@ -32,9 +40,7 @@ fn client_server_round_trip() {
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let tcp_addr = listener.local_addr().unwrap();
-    thread::spawn(move || {
-        cloison_ikev2_tcpd::server::serve(listener, Config::new(gw_addr, SOURCE))
-    });
+    thread::spawn(move || cloison_ikev2_tcpd::server::serve(listener, small(gw_addr)));
 
     let relay_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
     let relay_addr = relay_udp.local_addr().unwrap();
@@ -76,7 +82,7 @@ fn session_slot_released_after_close() {
     let gw_addr = gw_charon.local_addr().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let tcp_addr = listener.local_addr().unwrap();
-    let mut cfg = Config::new(gw_addr, SOURCE);
+    let mut cfg = small(gw_addr);
     cfg.max_conns = 1;
     cfg.max_per_origin = 1;
     thread::spawn(move || cloison_ikev2_tcpd::server::serve(listener, cfg));
@@ -141,7 +147,7 @@ fn closed_within(t: &mut TcpStream, d: Duration) -> bool {
 #[test]
 fn per_origin_limit() {
     let (tcp_addr, gw_charon) = start(|c| {
-        let mut cfg = Config::new(c, SOURCE);
+        let mut cfg = small(c);
         cfg.max_conns = 8;
         cfg.max_per_origin = 1;
         cfg
@@ -165,7 +171,7 @@ fn per_origin_limit() {
 #[test]
 fn idle_session_closed() {
     let (tcp_addr, gw_charon) = start(|c| {
-        let mut cfg = Config::new(c, SOURCE);
+        let mut cfg = small(c);
         cfg.idle = Duration::from_secs(1);
         cfg
     });
@@ -184,7 +190,7 @@ fn idle_session_closed() {
 #[test]
 fn silent_connection_released() {
     let (tcp_addr, gw_charon) = start(|c| {
-        let mut cfg = Config::new(c, SOURCE);
+        let mut cfg = small(c);
         cfg.max_conns = 1;
         cfg.max_per_origin = 1;
         cfg
@@ -207,4 +213,39 @@ fn origin_key_groups_ipv6_by_64() {
     assert_ne!(k("2001:db8:1:2::1"), k("2001:db8:1:3::1"));
     assert_eq!(k("::ffff:192.0.2.7"), k("192.0.2.7"));
     assert_ne!(k("192.0.2.7"), k("192.0.2.8"));
+}
+
+/// Un datagramme envoyé par charon vers une socket rendue à la réserve (reste de la
+/// session précédente) n'atteint pas le client suivant qui hérite de cette socket.
+#[test]
+fn stale_datagram_not_delivered_to_next_client() {
+    let (tcp_addr, gw_charon) = start(|c| {
+        let mut cfg = small(c);
+        cfg.max_conns = 1;
+        cfg.max_per_origin = 1;
+        cfg
+    });
+    let mut buf = [0u8; 64];
+    let mut ports = Vec::new();
+    // réserve de 2 sockets : la 1re session et la 3e partagent la même
+    for i in 0..3u8 {
+        let mut t = open(tcp_addr, i);
+        let (_, from) = gw_charon.recv_from(&mut buf).unwrap();
+        ports.push(from);
+        if i == 2 {
+            assert_eq!(from, ports[0], "réserve non circulaire");
+            // la session 3 ne doit recevoir que la réponse qui lui est destinée
+            gw_charon.send_to(&[0x33], from).unwrap();
+            let mut frame = [0u8; 3];
+            t.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            t.read_exact(&mut frame).unwrap();
+            assert_eq!(frame, [0, 3, 0x33], "reste d'une session précédente reçu");
+        }
+        drop(t);
+        thread::sleep(Duration::from_millis(400));
+        if i == 0 {
+            // reste de la session 1, arrivé pendant que sa socket attend dans la réserve
+            gw_charon.send_to(&[0x11], from).unwrap();
+        }
+    }
 }

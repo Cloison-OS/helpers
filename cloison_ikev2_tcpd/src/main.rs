@@ -11,6 +11,8 @@
 // la passerelle redirigeant 443 vers 4500 (pf rdr). Port non privilégié : le relais
 // de la passerelle tourne sans aucun privilège. La passerelle peut être un nom.
 
+#![forbid(unsafe_code)]
+
 use std::net::{IpAddr, SocketAddr, TcpListener, ToSocketAddrs, UdpSocket};
 use std::process::ExitCode;
 
@@ -80,7 +82,9 @@ fn run(args: &[String]) -> Result<(), String> {
                 })
             };
             cfg.max_conns = num("--max-conns", cfg.max_conns as u64)? as usize;
-            cfg.max_per_origin = num("--max-per-origin", cfg.max_per_origin as u64)? as usize;
+            // par défaut, jamais au-delà du plafond global
+            let per_origin_default = cfg.max_per_origin.min(cfg.max_conns) as u64;
+            cfg.max_per_origin = num("--max-per-origin", per_origin_default)? as usize;
             cfg.idle = std::time::Duration::from_secs(num("--idle", cfg.idle.as_secs())?);
             cfg.check().map_err(|e| e.to_string())?;
             let l = TcpListener::bind(listen).map_err(|e| format!("écoute {listen} : {e}"))?;
@@ -88,7 +92,25 @@ fn run(args: &[String]) -> Result<(), String> {
                 "cloison-ikev2-tcpd: serveur, TCP {listen} -> UDP {charon} depuis {source}, {} sessions dont {} par origine, inactivité {} s",
                 cfg.max_conns, cfg.max_per_origin, cfg.idle.as_secs()
             );
-            cloison_ikev2_tcpd::server::serve(l, cfg).map_err(|e| e.to_string())
+            let opening = std::time::Instant::now();
+            let pool = 2 * cfg.max_conns;
+            let server = cloison_ikev2_tcpd::server::Server::new(l, cfg)
+                .map_err(|e| format!("sockets vers charon : {e}"))?;
+            let ready = format!(
+                "cloison-ikev2-tcpd: réserve de {pool} sockets vers charon ouverte en {} ms",
+                opening.elapsed().as_millis()
+            );
+            // Tout est ouvert : plus aucun accès nouveau au système (Capsicum). Une
+            // seule ligne : daemon(8) peut fusionner deux écritures rapprochées.
+            match cloison_ikev2_tcpd::sandbox::enter() {
+                Ok(true) => eprintln!("{ready} ; mode capacité Capsicum actif"),
+                Ok(false) if cfg!(target_os = "freebsd") => {
+                    return Err("mode capacité Capsicum non confirmé".into())
+                }
+                Ok(false) => eprintln!("{ready}"),
+                Err(e) => return Err(format!("mode capacité Capsicum : {e}")),
+            }
+            server.run().map_err(|e| e.to_string())
         }
         _ => Err("usage : cloison-ikev2-tcpd client|server ...".into()),
     }

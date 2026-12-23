@@ -53,6 +53,17 @@ D'autres délais fixes s'appliquent :
 
 Une connexion au-delà d'un plafond est fermée aussitôt. Une session close rend sa place.
 
+### Capsicum (FreeBSD)
+Le relais serveur entre en **mode capacité** dès que ses sockets sont ouvertes, avant d'accepter la première connexion. Il ne peut alors plus ouvrir de fichier ni de socket, ni se lier ou se connecter à une adresse. Il n'agit que sur ses descripteurs déjà ouverts : il accepte sur l'écoute et échange sur les sockets connectées. S'il ne peut pas entrer dans ce mode, il refuse de démarrer.
+
+Le mode capacité interdit de créer une socket par session. Le relais ouvre donc au démarrage une **réserve de 2 × `--max-conns` sockets UDP**, liées à `--source` et connectées à charon, et il les prête aux sessions :
+- une socket rendue repart en fin de file : elle ne resert qu'après toutes les autres ;
+- au moment du prêt, elle est vidée de tout datagramme reçu entre-temps, par exemple l'ESP d'un SA que charon n'a pas encore supprimé. Rien de la session précédente n'atteint donc le client suivant.
+
+Le relais utilise ainsi environ 3 × `--max-conns` descripteurs : la réserve, et une connexion TCP par session.
+
+Seul le module `sandbox` contient du code `unsafe`, pour les appels `cap_enter` et `cap_getmode`. Le reste du crate l'interdit (`deny(unsafe_code)`, et `forbid` dans `main.rs`).
+
 ### Journal
 Le relais écrit sur la sortie d'erreur, que `daemon -S` envoie à syslog. Chaque session a deux lignes, à l'ouverture et à la fermeture. Ces lignes relient l'adresse réelle du client au port local vu par charon, et permettent de rattacher les lignes de charon, `127.0.0.2[port]`, à ce client :
 
@@ -89,6 +100,8 @@ Ces deux constats viennent du banc client Windows (VM Hyper-V face à `ike0`).
   - plafond par origine ;
   - regroupement IPv6 par /64 ;
   - fermeture après inactivité ;
-  - connexion sans préambule.
+  - connexion sans préambule ;
+  - aucun reste d'une session précédente transmis au client suivant ;
+  - le binaire lui-même : démarrage, mode capacité sous FreeBSD, sessions successives sur la réserve.
 
 Le relais serveur parle à charon depuis `127.0.0.2`. Sous Linux, tout `127.0.0.0/8` est local et les tests passent tels quels. Sous FreeBSD, il faut d'abord l'alias : `ifconfig lo0 alias 127.0.0.2/32`.
