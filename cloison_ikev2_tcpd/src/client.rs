@@ -5,7 +5,8 @@
 // retransmet). Seuls les datagrammes venus de la boucle locale sont acceptés.
 
 use std::io::{self, Write};
-use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::net::{Shutdown, SocketAddr, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -15,20 +16,30 @@ use crate::{is_nat_keepalive, read_frame, write_frame, PREAMBLE};
 /// Délai d'établissement de la connexion TCP.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// État partagé entre le fil montant (charon → passerelle) et le fil descendant.
+/// Aucun verrou n'est tenu pendant un envoi : un sens ne retarde jamais l'autre.
 struct Shared {
-    /// Connexion vers la passerelle, si ouverte.
-    tcp: Option<TcpStream>,
-    /// Adresse de charon, apprise au premier datagramme.
-    charon: Option<SocketAddr>,
+    /// Adresse de charon, apprise au fil des datagrammes.
+    charon: Mutex<Option<SocketAddr>>,
+    /// Numéro de version de `charon` : le fil descendant ne prend le verrou que
+    /// lorsqu'il change.
+    charon_version: AtomicU64,
+    /// Plus grand numéro de connexion dont le fil descendant a constaté la fin.
+    closed: AtomicU64,
 }
 
 /// Relaie entre `udp` (déjà liée en boucle locale) et la passerelle `gateway`.
 /// Ne rend la main qu'en cas d'erreur sur la socket UDP.
 pub fn serve(udp: UdpSocket, gateway: SocketAddr) -> io::Result<()> {
-    let shared = Arc::new(Mutex::new(Shared {
-        tcp: None,
-        charon: None,
-    }));
+    let shared = Arc::new(Shared {
+        charon: Mutex::new(None),
+        charon_version: AtomicU64::new(0),
+        closed: AtomicU64::new(0),
+    });
+    // Connexion vers la passerelle, si ouverte, et son numéro (à partir de 1).
+    let mut conn: Option<(u64, TcpStream)> = None;
+    let mut last_id: u64 = 0;
+    let mut charon: Option<SocketAddr> = None;
     let mut buf = vec![0u8; 65536];
     loop {
         let (n, from) = udp.recv_from(&mut buf)?;
@@ -40,16 +51,28 @@ pub fn serve(udp: UdpSocket, gateway: SocketAddr) -> io::Result<()> {
         if n == 0 || is_nat_keepalive(datagram) {
             continue;
         }
-        let mut st = shared.lock().unwrap();
-        st.charon = Some(from);
-        if st.tcp.is_none() {
+        if charon != Some(from) {
+            charon = Some(from);
+            *shared.charon.lock().unwrap_or_else(|e| e.into_inner()) = charon;
+            shared.charon_version.fetch_add(1, Ordering::Release);
+        }
+        // connexion dont le fil descendant a constaté la fin : elle est fermée ici
+        if conn
+            .as_ref()
+            .is_some_and(|(id, _)| shared.closed.load(Ordering::Acquire) >= *id)
+        {
+            conn = None;
+        }
+        if conn.is_none() {
             match connect(gateway) {
                 Ok(tcp) => {
                     let reader = tcp.try_clone()?;
-                    st.tcp = Some(tcp);
+                    last_id += 1;
+                    conn = Some((last_id, tcp));
                     let udp = udp.try_clone()?;
                     let shared = Arc::clone(&shared);
-                    thread::spawn(move || downstream(reader, udp, shared));
+                    let id = last_id;
+                    thread::spawn(move || downstream(id, reader, udp, shared));
                 }
                 Err(e) => {
                     eprintln!("cloison-ikev2-tcpd: connexion à {gateway} impossible : {e}");
@@ -57,11 +80,13 @@ pub fn serve(udp: UdpSocket, gateway: SocketAddr) -> io::Result<()> {
                 }
             }
         }
-        let tcp = st.tcp.as_mut().unwrap();
+        let Some((_, tcp)) = conn.as_mut() else {
+            continue;
+        };
         if let Err(e) = write_frame(tcp, datagram) {
             eprintln!("cloison-ikev2-tcpd: envoi vers {gateway} : {e}");
-            let _ = tcp.shutdown(std::net::Shutdown::Both);
-            st.tcp = None;
+            let _ = tcp.shutdown(Shutdown::Both);
+            conn = None;
         }
     }
 }
@@ -75,14 +100,22 @@ fn connect(gateway: SocketAddr) -> io::Result<TcpStream> {
 }
 
 /// Passerelle → charon : chaque trame redevient un datagramme.
-fn downstream(tcp: TcpStream, udp: UdpSocket, shared: Arc<Mutex<Shared>>) {
+fn downstream(id: u64, tcp: TcpStream, udp: UdpSocket, shared: Arc<Shared>) {
     // lecture tamponnée : une trame demande sinon deux appels système
-    let mut tcp = io::BufReader::with_capacity(64 * 1024, tcp);
+    let mut reader = io::BufReader::with_capacity(64 * 1024, &tcp);
+    // adresse de charon et sa version, relues seulement quand la version change
+    let mut charon: (u64, Option<SocketAddr>) = (0, None);
     loop {
-        match read_frame(&mut tcp) {
+        match read_frame(&mut reader) {
             Ok(Some(frame)) => {
-                let charon = shared.lock().unwrap().charon;
-                if let Some(addr) = charon {
+                let version = shared.charon_version.load(Ordering::Acquire);
+                if version != charon.0 {
+                    charon = (
+                        version,
+                        *shared.charon.lock().unwrap_or_else(|e| e.into_inner()),
+                    );
+                }
+                if let Some(addr) = charon.1 {
                     if let Err(e) = udp.send_to(&frame, addr) {
                         eprintln!("cloison-ikev2-tcpd: envoi vers charon : {e}");
                     }
@@ -98,13 +131,9 @@ fn downstream(tcp: TcpStream, udp: UdpSocket, shared: Arc<Mutex<Shared>>) {
             }
         }
     }
-    let mut st = shared.lock().unwrap();
-    // Ne libère que si c'est encore cette connexion (une nouvelle a pu être ouverte).
-    if let Some(cur) = &st.tcp {
-        if cur.peer_addr().ok() == tcp.get_ref().peer_addr().ok()
-            && cur.local_addr().ok() == tcp.get_ref().local_addr().ok()
-        {
-            st.tcp = None;
-        }
-    }
+    // Fin de cette connexion, et d'elle seule (une nouvelle a pu être ouverte) : la
+    // passerelle est prévenue aussitôt, et le fil montant la fermera de son côté
+    // avant d'en ouvrir une autre.
+    let _ = tcp.shutdown(Shutdown::Both);
+    shared.closed.fetch_max(id, Ordering::Release);
 }

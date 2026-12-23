@@ -249,3 +249,52 @@ fn stale_datagram_not_delivered_to_next_client() {
         }
     }
 }
+
+/// Le relais client rouvre une connexion quand la passerelle a fermé la précédente, et
+/// les réponses reviennent par la nouvelle (charon retransmet ce qui s'est perdu entre-temps).
+#[test]
+fn client_reconnects_after_gateway_close() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_addr = listener.local_addr().unwrap();
+    let (tx, accepted) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for conn in listener.incoming().map_while(Result::ok) {
+            if tx.send(conn).is_err() {
+                break;
+            }
+        }
+    });
+    let relay_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let relay_addr = relay_udp.local_addr().unwrap();
+    thread::spawn(move || cloison_ikev2_tcpd::client::serve(relay_udp, tcp_addr));
+    let charon = UdpSocket::bind("127.0.0.1:0").unwrap();
+    charon
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut buf = [0u8; 64];
+    for i in 0..3u8 {
+        // retransmission, comme charon, jusqu'à l'ouverture d'une connexion
+        let mut t = (0..20)
+            .find_map(|_| {
+                charon.send_to(&[0x10 + i, i], relay_addr).unwrap();
+                accepted.recv_timeout(Duration::from_millis(300)).ok()
+            })
+            .unwrap_or_else(|| panic!("connexion {i} non ouverte"));
+        t.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut preamble = [0u8; 6];
+        t.read_exact(&mut preamble).unwrap();
+        assert_eq!(&preamble, b"IKETCP");
+        let frame = cloison_ikev2_tcpd::read_frame(&mut t).unwrap().unwrap();
+        assert_eq!(frame, [0x10 + i, i]);
+        // la réponse revient par cette connexion
+        t.write_all(&[0, 4, 0xB0, i]).unwrap();
+        let reply = loop {
+            let (n, _) = charon.recv_from(&mut buf).unwrap();
+            if buf[0] == 0xB0 {
+                break buf[..n].to_vec();
+            }
+        };
+        assert_eq!(reply, [0xB0, i]);
+        drop(t); // la passerelle ferme : la prochaine émission doit rouvrir
+    }
+}
