@@ -124,4 +124,12 @@ Ces deux constats viennent du banc client Windows (VM Hyper-V face à `ike0`).
   - aucun reste d'une session précédente transmis au client suivant ;
   - le binaire lui-même : démarrage, mode capacité sous FreeBSD, sessions successives sur la réserve.
 
+- des tests aléatoires (`tests/random.rs`), sans dépendance : un générateur xorshift64* à graine fixe, donc reproductibles à chaque CI.
+  - Trames aléatoires mises bout à bout et relues par morceaux, comme des segments TCP.
+  - Octets quelconques : jamais de panique, ni de trame vide ou trop longue, ni de lecture au-delà de la trame annoncée.
+  - Préambules altérés.
+  - Flux quelconques envoyés au relais serveur : seules les trames valides sont relayées, et le relais sert encore une session ensuite.
+
+  Pour un essai plus long : `CLOISON_RANDOM_SEED=1234 CLOISON_RANDOM_ITERS=200000 cargo test --release --test random`.
+
 Le relais serveur parle à charon depuis `127.0.0.2`. Sous Linux, tout `127.0.0.0/8` est local et les tests passent tels quels. Sous FreeBSD, il faut d'abord l'alias : `ifconfig lo0 alias 127.0.0.2/32`.
