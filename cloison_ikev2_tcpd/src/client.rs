@@ -29,8 +29,27 @@ struct Shared {
 }
 
 /// Relaie entre `udp` (déjà liée en boucle locale) et la passerelle `gateway`.
+/// L'adresse de charon est apprise au fil des datagrammes reçus.
 /// Ne rend la main qu'en cas d'erreur sur la socket UDP.
 pub fn serve(udp: UdpSocket, gateway: SocketAddr) -> io::Result<()> {
+    run(udp, gateway, false)
+}
+
+/// Comme [`serve`], charon étant à l'adresse `charon` et nulle part ailleurs : la
+/// socket lui est connectée. Le noyau écarte alors tout datagramme d'une autre
+/// origine, et les envois vers charon ne refont pas la recherche de route.
+pub fn serve_pinned(udp: UdpSocket, gateway: SocketAddr, charon: SocketAddr) -> io::Result<()> {
+    if !charon.ip().is_loopback() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "l'adresse de charon doit être en boucle locale",
+        ));
+    }
+    udp.connect(charon)?;
+    run(udp, gateway, true)
+}
+
+fn run(udp: UdpSocket, gateway: SocketAddr, pinned: bool) -> io::Result<()> {
     let shared = Arc::new(Shared {
         charon: Mutex::new(None),
         charon_version: AtomicU64::new(0),
@@ -83,6 +102,16 @@ pub fn serve(udp: UdpSocket, gateway: SocketAddr) -> io::Result<()> {
                     burst.leave(&udp)?;
                 }
             }
+            // charon absent lors d'un envoi précédent (ICMP « port injoignable ») :
+            // l'erreur est relevée ici, et le relais continue
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                more = false;
+            }
             Err(e) => return Err(e),
         }
         if batch.is_empty() || (more && !batch.is_full()) {
@@ -104,7 +133,7 @@ pub fn serve(udp: UdpSocket, gateway: SocketAddr) -> io::Result<()> {
                     let udp = udp.try_clone()?;
                     let shared = Arc::clone(&shared);
                     let id = last_id;
-                    thread::spawn(move || downstream(id, reader, udp, shared));
+                    thread::spawn(move || downstream(id, reader, udp, shared, pinned));
                 }
                 Err(e) => {
                     eprintln!("cloison-ikev2-tcpd: connexion à {gateway} impossible : {e}");
@@ -135,7 +164,7 @@ fn connect(gateway: SocketAddr) -> io::Result<TcpStream> {
 }
 
 /// Passerelle → charon : chaque trame redevient un datagramme.
-fn downstream(id: u64, tcp: TcpStream, udp: UdpSocket, shared: Arc<Shared>) {
+fn downstream(id: u64, tcp: TcpStream, udp: UdpSocket, shared: Arc<Shared>, pinned: bool) {
     // Une lecture du flux apporte toutes les trames que le noyau tient ; chacune
     // redevient un datagramme, sans allocation ni copie.
     let mut reader = FrameReader::new();
@@ -164,7 +193,12 @@ fn downstream(id: u64, tcp: TcpStream, udp: UdpSocket, shared: Arc<Shared>) {
             match reader.buffered() {
                 Ok(Some(frame)) => {
                     let Some(addr) = charon.1 else { continue };
-                    match udp.send_to(frame, addr) {
+                    let sent = if pinned {
+                        udp.send(frame)
+                    } else {
+                        udp.send_to(frame, addr)
+                    };
+                    match sent {
                         Ok(_) => {}
                         // socket en rafale dans l'autre sens (mode non bloquant
                         // partagé) et tampon d'envoi plein : datagramme perdu

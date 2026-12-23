@@ -17,6 +17,8 @@
 //   CLOISON_BANC_RATE    débit de la phase à charge modérée, en paquets/s (10000)
 //   CLOISON_BANC_RUNS    nombre de passes (3)
 //   CLOISON_BANC_BIN     autre binaire à mesurer (comparaison avec une référence)
+//   CLOISON_BANC_PIN     1 : le relais client reçoit --charon (socket connectée au
+//                        faux charon) ; 0 par défaut
 //   CLOISON_BANC_HOST    adresse de boucle locale du banc (127.0.0.1), autre que
 //                        127.0.0.2, d'où le relais serveur parle au faux charon
 //
@@ -261,17 +263,21 @@ impl Bench {
             ],
             "réserve de 4 sockets",
         );
-        let client_relay = spawn(
-            bin,
-            &[
-                "client",
-                "--listen",
-                &relay_addr.to_string(),
-                "--gateway",
-                &tcp_addr.to_string(),
-            ],
-            "client, UDP",
-        );
+        let mut args = vec![
+            "client".to_string(),
+            "--listen".to_string(),
+            relay_addr.to_string(),
+            "--gateway".to_string(),
+            tcp_addr.to_string(),
+        ];
+        if param("CLOISON_BANC_PIN", 0) == 1 {
+            args.extend([
+                "--charon".to_string(),
+                client.local_addr().unwrap().to_string(),
+            ]);
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let client_relay = spawn(bin, &args, "client, UDP");
 
         // premier datagramme : ouvre la session, donne l'adresse vue par la passerelle
         gateway
