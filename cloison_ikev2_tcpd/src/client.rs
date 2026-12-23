@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use crate::{is_nat_keepalive, read_frame, Burst, FrameBatch, PREAMBLE};
+use crate::{is_nat_keepalive, Burst, FrameBatch, FrameReader, PREAMBLE};
 
 /// Délai d'établissement de la connexion TCP.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -136,22 +136,35 @@ fn connect(gateway: SocketAddr) -> io::Result<TcpStream> {
 
 /// Passerelle → charon : chaque trame redevient un datagramme.
 fn downstream(id: u64, tcp: TcpStream, udp: UdpSocket, shared: Arc<Shared>) {
-    // lecture tamponnée : une trame demande sinon deux appels système
-    let mut reader = io::BufReader::with_capacity(64 * 1024, &tcp);
+    // Une lecture du flux apporte toutes les trames que le noyau tient ; chacune
+    // redevient un datagramme, sans allocation ni copie.
+    let mut reader = FrameReader::new();
     // adresse de charon et sa version, relues seulement quand la version change
     let mut charon: (u64, Option<SocketAddr>) = (0, None);
-    loop {
-        match read_frame(&mut reader) {
-            Ok(Some(frame)) => {
-                let version = shared.charon_version.load(Ordering::Acquire);
-                if version != charon.0 {
-                    charon = (
-                        version,
-                        *shared.charon.lock().unwrap_or_else(|e| e.into_inner()),
-                    );
-                }
-                if let Some(addr) = charon.1 {
-                    match udp.send_to(&frame, addr) {
+    'stream: loop {
+        match reader.fill(&mut &tcp) {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!("cloison-ikev2-tcpd: connexion fermée par la passerelle");
+                break;
+            }
+            Err(e) => {
+                eprintln!("cloison-ikev2-tcpd: flux invalide ou coupé : {e}");
+                break;
+            }
+        }
+        let version = shared.charon_version.load(Ordering::Acquire);
+        if version != charon.0 {
+            charon = (
+                version,
+                *shared.charon.lock().unwrap_or_else(|e| e.into_inner()),
+            );
+        }
+        loop {
+            match reader.buffered() {
+                Ok(Some(frame)) => {
+                    let Some(addr) = charon.1 else { continue };
+                    match udp.send_to(frame, addr) {
                         Ok(_) => {}
                         // socket en rafale dans l'autre sens (mode non bloquant
                         // partagé) et tampon d'envoi plein : datagramme perdu
@@ -159,14 +172,11 @@ fn downstream(id: u64, tcp: TcpStream, udp: UdpSocket, shared: Arc<Shared>) {
                         Err(e) => eprintln!("cloison-ikev2-tcpd: envoi vers charon : {e}"),
                     }
                 }
-            }
-            Ok(None) => {
-                eprintln!("cloison-ikev2-tcpd: connexion fermée par la passerelle");
-                break;
-            }
-            Err(e) => {
-                eprintln!("cloison-ikev2-tcpd: flux invalide ou coupé : {e}");
-                break;
+                Ok(None) => break,
+                Err(e) => {
+                    eprintln!("cloison-ikev2-tcpd: flux invalide ou coupé : {e}");
+                    break 'stream;
+                }
             }
         }
     }

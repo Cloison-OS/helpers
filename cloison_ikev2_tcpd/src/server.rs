@@ -33,12 +33,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::{read_frame, read_preamble, Burst, FrameBatch};
+use crate::{read_preamble, Burst, FrameBatch, FrameReader};
 
 /// Délai de réception du préambule.
 pub const PREAMBLE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Tampon de lecture du flux TCP du client.
-const READ_BUFFER: usize = 64 * 1024;
 /// Délai d'écriture vers le client : au-delà, la session est close.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Délai d'inactivité par défaut : quatre fois la DPD (30 s) des profils CloisonOS.
@@ -513,28 +511,41 @@ fn relay_with(
         let _ = up_tcp.shutdown(std::net::Shutdown::Both);
     });
 
-    // client → charon. Lecture tamponnée : une trame demande sinon deux appels
-    // système (en-tête, puis contenu).
-    let mut reader =
-        io::BufReader::with_capacity(READ_BUFFER, tcp.try_clone().map_err(|e| (local, e))?);
+    // client → charon. Une lecture du flux apporte toutes les trames que le noyau
+    // tient ; chacune redevient un datagramme, sans allocation ni copie.
+    let mut reader = FrameReader::new();
     let result = loop {
-        match read_frame(&mut reader) {
-            Ok(Some(frame)) => {
-                match udp.send(&frame) {
-                    Ok(_) => {}
-                    // socket en rafale dans l'autre sens (mode non bloquant partagé)
-                    // et tampon d'envoi plein : datagramme perdu, comme sur UDP
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                    Err(e) => break Err(e),
-                }
-                activity.touch();
-                counters.to_charon.fetch_add(1, Ordering::Relaxed);
-                counters
-                    .bytes_to_charon
-                    .fetch_add(frame.len() as u64, Ordering::Relaxed);
-            }
-            Ok(None) => break Ok("fermée par le client".to_string()),
+        match reader.fill(&mut &tcp) {
+            Ok(true) => {}
+            Ok(false) => break Ok("fermée par le client".to_string()),
             Err(e) => break Err(e),
+        }
+        let (mut frames, mut bytes) = (0u64, 0u64);
+        let outcome = loop {
+            match reader.buffered() {
+                Ok(Some(frame)) => {
+                    match udp.send(frame) {
+                        Ok(_) => {}
+                        // socket en rafale dans l'autre sens (mode non bloquant
+                        // partagé) et tampon d'envoi plein : datagramme perdu,
+                        // comme sur UDP
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                        Err(e) => break Err(e),
+                    }
+                    frames += 1;
+                    bytes += frame.len() as u64;
+                }
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(e),
+            }
+        };
+        if frames > 0 {
+            activity.touch();
+            counters.to_charon.fetch_add(frames, Ordering::Relaxed);
+            counters.bytes_to_charon.fetch_add(bytes, Ordering::Relaxed);
+        }
+        if let Err(e) = outcome {
+            break Err(e);
         }
     };
     let _ = tcp.shutdown(std::net::Shutdown::Both);

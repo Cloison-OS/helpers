@@ -76,6 +76,106 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(payload))
 }
 
+/// Taille du tampon de lecture d'un flux de trames : la trame la plus longue y tient.
+pub const READ_BUFFER: usize = 64 * 1024;
+
+/// Lecture d'un flux de trames dans un tampon réutilisé : les trames complètes sont
+/// rendues en place, sans allocation ni copie par trame, et une lecture du flux en
+/// apporte autant que le noyau en tient. Mêmes contrôles que [`read_frame`].
+///
+/// Usage : [`fill`](Self::fill), puis [`buffered`](Self::buffered) jusqu'à `None`,
+/// et ainsi de suite ; ou [`read`](Self::read), qui fait les deux.
+pub struct FrameReader {
+    buf: Vec<u8>,
+    /// Octets lus et pas encore rendus : `buf[start..end]`.
+    start: usize,
+    end: usize,
+}
+
+impl Default for FrameReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FrameReader {
+    pub fn new() -> FrameReader {
+        FrameReader {
+            buf: vec![0u8; READ_BUFFER],
+            start: 0,
+            end: 0,
+        }
+    }
+
+    /// Bornes du contenu de la prochaine trame complète du tampon, qui est consommée.
+    fn next(&mut self) -> io::Result<Option<(usize, usize)>> {
+        let available = self.end - self.start;
+        if available < 2 {
+            return Ok(None);
+        }
+        let len = u16::from_be_bytes([self.buf[self.start], self.buf[self.start + 1]]) as usize;
+        if len < 3 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "trame vide ou longueur invalide",
+            ));
+        }
+        if available < len {
+            return Ok(None);
+        }
+        let content = (self.start + 2, self.start + len);
+        self.start += len;
+        Ok(Some(content))
+    }
+
+    /// Prochaine trame complète déjà lue, sans toucher au flux ; `Ok(None)` s'il faut
+    /// d'abord lire ([`fill`](Self::fill)).
+    pub fn buffered(&mut self) -> io::Result<Option<&[u8]>> {
+        Ok(self.next()?.map(|(from, to)| &self.buf[from..to]))
+    }
+
+    /// Lit le flux une fois, à la suite de ce qui reste. `Ok(false)` en fin de flux
+    /// propre (aucun octet de trame en attente) ; une fin de flux au milieu d'une
+    /// trame est une erreur.
+    pub fn fill<R: Read>(&mut self, r: &mut R) -> io::Result<bool> {
+        // Le reste, une trame incomplète, revient en tête du tampon : il y a alors
+        // toujours la place de la finir.
+        if self.start > 0 {
+            self.buf.copy_within(self.start..self.end, 0);
+            self.end -= self.start;
+            self.start = 0;
+        }
+        if self.end == self.buf.len() {
+            return Ok(true); // tampon plein de trames complètes non encore rendues
+        }
+        loop {
+            match r.read(&mut self.buf[self.end..]) {
+                Ok(0) if self.end == 0 => return Ok(false),
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => {
+                    self.end += n;
+                    return Ok(true);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Lit une trame ; `Ok(None)` en fin de flux propre. La trame reste valable
+    /// jusqu'à l'appel suivant.
+    pub fn read<R: Read>(&mut self, r: &mut R) -> io::Result<Option<&[u8]>> {
+        loop {
+            if let Some((from, to)) = self.next()? {
+                return Ok(Some(&self.buf[from..to]));
+            }
+            if !self.fill(r)? {
+                return Ok(None);
+            }
+        }
+    }
+}
+
 /// Taille visée d'un lot de trames : au-delà, le lot est écrit avant de recevoir
 /// d'autres datagrammes.
 pub const BATCH_TARGET: usize = 64 * 1024;
@@ -276,6 +376,69 @@ mod tests {
         assert!(read_frame(&mut Cursor::new(vec![0])).is_err());
         // fin de flux propre
         assert!(read_frame(&mut Cursor::new(Vec::new())).unwrap().is_none());
+    }
+
+    #[test]
+    fn frame_reader_reads_frames_in_place() {
+        let ike = [0, 0, 0, 0, 0x21, 0x20, 0x22, 0x08];
+        let mut stream = encode(&ike).unwrap();
+        stream.extend(encode(&[7]).unwrap());
+        let mut c = Cursor::new(stream);
+        let mut r = FrameReader::new();
+        assert_eq!(r.read(&mut c).unwrap(), Some(&ike[..]));
+        assert_eq!(r.read(&mut c).unwrap(), Some(&[7u8][..]));
+        assert!(r.read(&mut c).unwrap().is_none());
+        // les deux trames arrivent en une lecture : la seconde est rendue sans relire
+        let mut c = Cursor::new(c.into_inner());
+        let mut r = FrameReader::new();
+        assert!(r.fill(&mut c).unwrap());
+        assert_eq!(r.buffered().unwrap(), Some(&ike[..]));
+        assert_eq!(r.buffered().unwrap(), Some(&[7u8][..]));
+        assert!(r.buffered().unwrap().is_none());
+        assert!(!r.fill(&mut c).unwrap());
+    }
+
+    #[test]
+    fn frame_reader_rejects_bad_frames() {
+        let read = |data: &[u8]| {
+            let mut r = FrameReader::new();
+            r.read(&mut Cursor::new(data.to_vec()))
+                .map(|f| f.map(<[u8]>::to_vec))
+        };
+        for bad in [&[0u8, 0][..], &[0, 1], &[0, 2]] {
+            let kind = read(bad).unwrap_err().kind();
+            assert_eq!(kind, io::ErrorKind::InvalidData, "{bad:?}");
+        }
+        // longueur annoncée plus grande que les données, en-tête tronqué
+        for cut in [&[0u8, 10, 1, 2][..], &[0]] {
+            let kind = read(cut).unwrap_err().kind();
+            assert_eq!(kind, io::ErrorKind::UnexpectedEof, "{cut:?}");
+        }
+        // fin de flux propre
+        assert!(read(&[]).unwrap().is_none());
+        // une trame valide puis une longueur invalide : la trame, puis l'erreur
+        let mut c = Cursor::new(vec![0, 3, 9, 0, 2]);
+        let mut r = FrameReader::new();
+        assert_eq!(r.read(&mut c).unwrap(), Some(&[9u8][..]));
+        assert!(r.read(&mut c).is_err());
+    }
+
+    #[test]
+    fn frame_reader_largest_frames() {
+        // trois trames de taille maximale : chacune remplit presque tout le tampon
+        let payload: Vec<u8> = (0..MAX_PAYLOAD).map(|i| (i % 251) as u8).collect();
+        let mut stream = Vec::new();
+        for _ in 0..3 {
+            stream.extend(encode(&payload).unwrap());
+        }
+        stream.extend(encode(&[1]).unwrap());
+        let mut c = Cursor::new(stream);
+        let mut r = FrameReader::new();
+        for _ in 0..3 {
+            assert_eq!(r.read(&mut c).unwrap(), Some(&payload[..]));
+        }
+        assert_eq!(r.read(&mut c).unwrap(), Some(&[1u8][..]));
+        assert!(r.read(&mut c).unwrap().is_none());
     }
 
     #[test]
