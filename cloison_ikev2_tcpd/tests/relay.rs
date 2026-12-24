@@ -445,7 +445,8 @@ fn fake_gateway() -> (SocketAddr, std::sync::mpsc::Receiver<TcpStream>) {
 
 /// Avec `--charon`, la socket du relais client est connectée à charon : un autre
 /// processus local ne peut ni injecter un datagramme vers la passerelle, ni détourner
-/// vers lui les réponses.
+/// vers lui les réponses. Un datagramme reçu avant la connexion de la socket, encore
+/// en file, est écarté lui aussi.
 #[test]
 fn pinned_client_ignores_other_sources() {
     let (tcp_addr, accepted) = fake_gateway();
@@ -456,14 +457,16 @@ fn pinned_client_ignores_other_sources() {
     let relay_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
     let relay_addr = relay_udp.local_addr().unwrap();
     let charon_addr = charon.local_addr().unwrap();
-    thread::spawn(move || {
-        cloison_ikev2_tcpd::client::serve_pinned(relay_udp, tcp_addr, charon_addr)
-    });
-
     let intruder = UdpSocket::bind("127.0.0.1:0").unwrap();
     intruder
         .set_read_timeout(Some(Duration::from_millis(300)))
         .unwrap();
+    // avant `connect` : le datagramme reste en file
+    intruder.send_to(&[0xEE, 0], relay_addr).unwrap();
+    thread::spawn(move || {
+        cloison_ikev2_tcpd::client::serve_pinned(relay_udp, tcp_addr, charon_addr)
+    });
+    thread::sleep(Duration::from_millis(100));
     intruder.send_to(&[0xEE, 1], relay_addr).unwrap();
     thread::sleep(Duration::from_millis(100));
     charon.send_to(&[0xC0, 1], relay_addr).unwrap();
@@ -509,10 +512,15 @@ fn pinned_client_survives_charon_restart() {
     thread::spawn(move || {
         cloison_ikev2_tcpd::client::serve_pinned(relay_udp, tcp_addr, charon_addr)
     });
-    charon.send_to(&[0xC0, 1], relay_addr).unwrap();
-    let mut t = accepted
-        .recv_timeout(Duration::from_secs(5))
+    // retransmission, comme charon : sous FreeBSD, un datagramme arrivé pendant le
+    // `connect` du relais peut se perdre
+    let mut t = (0..20)
+        .find_map(|_| {
+            charon.send_to(&[0xC0, 1], relay_addr).unwrap();
+            accepted.recv_timeout(Duration::from_millis(300)).ok()
+        })
         .expect("connexion non ouverte");
+    t.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     assert_eq!(
         cloison_ikev2_tcpd::read_frame(&mut t).unwrap().unwrap(),
         [0xC0, 1]
@@ -529,10 +537,14 @@ fn pinned_client_survives_charon_restart() {
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     charon.send_to(&[0xC0, 2], relay_addr).unwrap();
-    assert_eq!(
-        cloison_ikev2_tcpd::read_frame(&mut t).unwrap().unwrap(),
-        [0xC0, 2]
-    );
+    // les retransmissions de la première trame ont pu partir aussi
+    let frame = loop {
+        let f = cloison_ikev2_tcpd::read_frame(&mut t).unwrap().unwrap();
+        if f != [0xC0, 1] {
+            break f;
+        }
+    };
+    assert_eq!(frame, [0xC0, 2]);
     t.write_all(&[0, 4, 0xD0, 9]).unwrap();
     let mut buf = [0u8; 64];
     let (n, _) = charon.recv_from(&mut buf).unwrap();

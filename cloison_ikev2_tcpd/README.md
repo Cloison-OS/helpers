@@ -41,7 +41,7 @@ En mode TCP, le client n'occupe ainsi ni UDP 500 ni UDP 4500, et n'entre pas en 
 
 **Option `--charon`** (facultative) : l'adresse UDP de charon, en boucle locale, soit `127.0.0.1:14601` avec la configuration ci-dessus.
 - Sans elle, le relais apprend l'adresse de charon des datagrammes qu'il reçoit : le dernier émetteur local reçoit les réponses de la passerelle.
-- Avec elle, la socket du relais est connectée à charon. Le noyau écarte tout datagramme d'une autre origine : un autre processus local ne peut ni émettre vers la passerelle, ni détourner les réponses. Les envois vers charon coûtent aussi moins cher (voir les mesures).
+- Avec elle, la socket du relais est connectée à charon. Le noyau écarte tout datagramme d'une autre origine : un autre processus local ne peut ni émettre vers la passerelle, ni détourner les réponses. Un datagramme reçu avant la connexion de la socket reste en file sous FreeBSD : le relais l'écarte lui-même. Les envois vers charon coûtent aussi moins cher (voir les mesures).
 
 Si charon est arrêté quand une trame arrive de la passerelle, le système signale ensuite une erreur sur la socket (ICMP « port injoignable »). Le relais l'ignore et continue : il sert charon à son retour.
 
@@ -166,7 +166,7 @@ Limites de ces chiffres :
 - des rafales par les deux relais : chaque datagramme reste une trame et arrive intact, une seule fois, dans l'ordre ; les keepalives glissés dans une rafale ne sont pas relayés ; un datagramme isolé après une rafale n'attend pas le suivant ;
 - les tests du relais client :
   - nouvelle connexion après une fermeture par la passerelle ;
-  - avec `--charon` : datagrammes d'un autre émetteur local écartés, réponses jamais détournées, adresse hors boucle locale refusée, arrêt puis retour de charon.
+  - avec `--charon` : datagrammes d'un autre émetteur local écartés, y compris reçus avant la connexion de la socket, réponses jamais détournées, adresse hors boucle locale refusée, arrêt puis retour de charon.
 - les tests du relais serveur :
   - source distincte de charon ;
   - place libérée après fermeture ;

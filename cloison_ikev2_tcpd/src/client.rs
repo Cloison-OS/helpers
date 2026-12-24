@@ -32,12 +32,13 @@ struct Shared {
 /// L'adresse de charon est apprise au fil des datagrammes reçus.
 /// Ne rend la main qu'en cas d'erreur sur la socket UDP.
 pub fn serve(udp: UdpSocket, gateway: SocketAddr) -> io::Result<()> {
-    run(udp, gateway, false)
+    run(udp, gateway, None)
 }
 
 /// Comme [`serve`], charon étant à l'adresse `charon` et nulle part ailleurs : la
 /// socket lui est connectée. Le noyau écarte alors tout datagramme d'une autre
-/// origine, et les envois vers charon ne refont pas la recherche de route.
+/// origine, et les envois vers charon ne refont pas la recherche de route. Un
+/// datagramme reçu avant `connect`, encore en file, est écarté par le relais.
 pub fn serve_pinned(udp: UdpSocket, gateway: SocketAddr, charon: SocketAddr) -> io::Result<()> {
     if !charon.ip().is_loopback() {
         return Err(io::Error::new(
@@ -46,10 +47,11 @@ pub fn serve_pinned(udp: UdpSocket, gateway: SocketAddr, charon: SocketAddr) -> 
         ));
     }
     udp.connect(charon)?;
-    run(udp, gateway, true)
+    run(udp, gateway, Some(charon))
 }
 
-fn run(udp: UdpSocket, gateway: SocketAddr, pinned: bool) -> io::Result<()> {
+/// `pinned` : adresse de charon, à laquelle la socket est connectée.
+fn run(udp: UdpSocket, gateway: SocketAddr, pinned: Option<SocketAddr>) -> io::Result<()> {
     let shared = Arc::new(Shared {
         charon: Mutex::new(None),
         charon_version: AtomicU64::new(0),
@@ -71,6 +73,12 @@ fn run(udp: UdpSocket, gateway: SocketAddr, pinned: bool) -> io::Result<()> {
                 eprintln!(
                     "cloison-ikev2-tcpd: datagramme refusé de {from} (boucle locale seulement)"
                 );
+            }
+            // `connect` n'écarte que les datagrammes à venir : un datagramme d'un
+            // autre émetteur, reçu entre `bind` et `connect`, est encore en file
+            // (constaté sous FreeBSD)
+            Ok((_, from)) if pinned.is_some_and(|c| c != from) => {
+                eprintln!("cloison-ikev2-tcpd: datagramme refusé de {from} (charon seulement)");
             }
             Ok((n, _)) if n == 0 || is_nat_keepalive(batch.pending(n)) => {}
             Ok((n, from)) => {
@@ -133,6 +141,7 @@ fn run(udp: UdpSocket, gateway: SocketAddr, pinned: bool) -> io::Result<()> {
                     let udp = udp.try_clone()?;
                     let shared = Arc::clone(&shared);
                     let id = last_id;
+                    let pinned = pinned.is_some();
                     thread::spawn(move || downstream(id, reader, udp, shared, pinned));
                 }
                 Err(e) => {
