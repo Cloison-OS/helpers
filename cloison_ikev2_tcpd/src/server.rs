@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::{read_preamble, Burst, FrameBatch, FrameReader};
+use crate::{is_nat_keepalive, read_preamble, send_retrying, Burst, FrameBatch, FrameReader};
 
 /// Délai de réception du préambule.
 pub const PREAMBLE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -449,7 +449,9 @@ fn relay_with(
         let mut burst = Burst::new();
         while !up_stop.load(Ordering::SeqCst) {
             match up_udp.recv(batch.slot()) {
-                Ok(0) => {}
+                // keepalive NAT-T de charon : inutile sur TCP, jamais relayé ; en
+                // rafale, le lot continue de grossir
+                Ok(n) if n == 0 || is_nat_keepalive(batch.pending(n)) => continue,
                 Ok(n) => {
                     if batch.push(n).is_err() {
                         break;
@@ -524,10 +526,11 @@ fn relay_with(
         let outcome = loop {
             match reader.buffered() {
                 Ok(Some(frame)) => {
-                    match udp.send(frame) {
+                    // la socket peut être en rafale dans l'autre sens (mode non
+                    // bloquant partagé) : l'envoi attend comme en mode bloquant
+                    match send_retrying(|| udp.send(frame)) {
                         Ok(_) => {}
-                        // socket en rafale dans l'autre sens (mode non bloquant
-                        // partagé) et tampon d'envoi plein : datagramme perdu,
+                        // tampon d'envoi plein au-delà de SEND_RETRY_LIMIT : perdu,
                         // comme sur UDP
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                         Err(e) => break Err(e),

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use crate::{is_nat_keepalive, Burst, FrameBatch, FrameReader, PREAMBLE};
+use crate::{is_nat_keepalive, send_retrying, Burst, FrameBatch, FrameReader, PREAMBLE};
 
 /// Délai d'établissement de la connexion TCP.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -193,15 +193,18 @@ fn downstream(id: u64, tcp: TcpStream, udp: UdpSocket, shared: Arc<Shared>, pinn
             match reader.buffered() {
                 Ok(Some(frame)) => {
                     let Some(addr) = charon.1 else { continue };
-                    let sent = if pinned {
-                        udp.send(frame)
-                    } else {
-                        udp.send_to(frame, addr)
-                    };
+                    // la socket peut être en rafale dans l'autre sens (mode non
+                    // bloquant partagé) : l'envoi attend comme en mode bloquant
+                    let sent = send_retrying(|| {
+                        if pinned {
+                            udp.send(frame)
+                        } else {
+                            udp.send_to(frame, addr)
+                        }
+                    });
                     match sent {
                         Ok(_) => {}
-                        // socket en rafale dans l'autre sens (mode non bloquant
-                        // partagé) et tampon d'envoi plein : datagramme perdu
+                        // tampon d'envoi plein au-delà de SEND_RETRY_LIMIT : perdu
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                         Err(e) => eprintln!("cloison-ikev2-tcpd: envoi vers charon : {e}"),
                     }

@@ -18,6 +18,7 @@ cloison-ikev2-tcpd server --listen 0.0.0.0 --charon 127.0.0.1:4500 --source 127.
 - **Chaque datagramme UDP correspond à une trame**, dans les deux sens : l'IKE précédé du marqueur non-ESP (4 octets nuls), l'ESP tel quel.
 - Les trames vides, trop longues ou tronquées sont refusées, et le préambule est vérifié. Les keepalives NAT-T (`0xFF`) ne sont jamais relayés.
 - **Regroupement sans attente.** Quand plusieurs datagrammes sont déjà arrivés, le relais les écrit dans le flux TCP en un seul appel, 64 Kio au plus par écriture. Il ne retient jamais un datagramme pour attendre le suivant : il ne prend que ce que le noyau a déjà reçu, par une lecture non bloquante, puis il envoie. Un datagramme isolé part comme avant, sans appel système de plus. Dans l'autre sens, une lecture du flux rend toutes les trames reçues, et chacune redevient un datagramme. Aucune allocation ni copie n'est faite par trame.
+- **Mode non bloquant partagé.** La lecture non bloquante d'une rafale bascule la socket UDP en mode non bloquant. Ce mode appartient à la socket, et non au descripteur : il vaut aussi pour le clone par lequel l'autre fil du relais envoie vers charon. Un envoi qui trouve alors le tampon d'envoi plein rend `WouldBlock` au lieu d'attendre. Le relais le reprend, comme l'aurait fait un envoi bloquant, et n'abandonne le datagramme qu'après 100 ms. Seul le fil qui gère la rafale lit la socket.
 
 ## Mode client (client Windows, client-windows lot 3)
 Le relais écoute en UDP sur la **boucle locale seulement** et refuse tout autre émetteur. Il ouvre la connexion TCP à la demande, et la rouvre après une coupure : charon retransmet.
@@ -175,8 +176,10 @@ Limites de ces chiffres :
   - connexion sans préambule ;
   - aucun reste d'une session précédente transmis au client suivant ;
   - une rafale de charon vers un client, de tailles très diverses : une trame par datagramme ;
+  - les keepalives NAT-T de charon, isolés ou dans une rafale, jamais relayés vers le client ;
   - le binaire lui-même : démarrage, mode capacité sous FreeBSD, sessions successives sur la réserve.
 
+- le mode non bloquant partagé (`tests/nonblocking.rs`) : une rafale rend non bloquants tous les clones de la socket ; un envoi sur un clone dont le tampon est plein n'est pas perdu (sous Linux, par une paire de sockets locales en datagrammes, la boucle locale UDP ne se saturant pas) ;
 - des tests aléatoires (`tests/random.rs`), sans dépendance : un générateur xorshift64* à graine fixe, donc reproductibles à chaque CI.
   - Trames aléatoires mises bout à bout et relues par morceaux, comme des segments TCP.
   - Octets quelconques : jamais de panique, ni de trame vide ou trop longue, ni de lecture au-delà de la trame annoncée.

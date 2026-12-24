@@ -343,6 +343,37 @@ fn charon_burst_is_one_frame_per_datagram() {
     }
 }
 
+/// Les keepalives NAT-T de charon (un octet 0xFF), y compris au milieu d'une rafale,
+/// n'atteignent jamais le flux TCP du client : seules les autres trames y passent.
+#[test]
+fn charon_keepalives_not_relayed() {
+    let (tcp_addr, gw_charon) = start(small);
+    let mut buf = [0u8; 64];
+    let mut t = open(tcp_addr, 1);
+    let (_, session) = gw_charon.recv_from(&mut buf).unwrap();
+    t.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    // isolé, puis glissé dans des rafales
+    gw_charon.send_to(&[0xFF], session).unwrap();
+    thread::sleep(Duration::from_millis(50));
+    for round in 0..3u8 {
+        for k in 0..8u8 {
+            if k % 3 == 1 {
+                gw_charon.send_to(&[0xFF], session).unwrap();
+            }
+            gw_charon.send_to(&[0xE0 + round, k], session).unwrap();
+        }
+        for k in 0..8u8 {
+            let frame = cloison_ikev2_tcpd::read_frame(&mut t).unwrap().unwrap();
+            assert_eq!(frame, [0xE0 + round, k], "série {round}");
+        }
+    }
+    // rien d'autre dans le flux
+    t.set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let mut rest = [0u8; 16];
+    assert!(t.read(&mut rest).is_err(), "trame en trop");
+}
+
 /// Le relais client rouvre une connexion quand la passerelle a fermé la précédente, et
 /// les réponses reviennent par la nouvelle (charon retransmet ce qui s'est perdu entre-temps).
 #[test]

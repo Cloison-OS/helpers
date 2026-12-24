@@ -282,9 +282,13 @@ pub const BURST_GAP: Duration = Duration::from_millis(1);
 /// elle revient au mode bloquant dès qu'il n'y a plus rien. Un datagramme isolé (IKE,
 /// trafic clairsemé) ne coûte ainsi aucun appel système de plus.
 ///
-/// Le mode non bloquant vaut pour tous les descripteurs de la même socket : un envoi
-/// fait par un autre fil pendant une rafale peut donc rendre `WouldBlock`, que
-/// l'appelant traite comme la perte du datagramme.
+/// Le mode non bloquant n'est pas propre au descripteur : il appartient à la
+/// description de fichier (`O_NONBLOCK`, et de même sous Windows pour la socket), que
+/// partagent tous les clones (`try_clone`, soit `dup`). Pendant une rafale, un envoi
+/// fait par un autre fil sur un clone de la socket peut donc rendre `WouldBlock` là
+/// où il aurait attendu : tout envoi sur une socket gérée par `Burst` passe par
+/// [`send_retrying`], qui attend comme en mode bloquant au lieu de perdre le
+/// datagramme. Seul le fil qui tient le `Burst` lit la socket.
 #[derive(Default)]
 pub struct Burst {
     active: bool,
@@ -322,6 +326,38 @@ impl Burst {
             self.last = Some(Instant::now());
         }
         Ok(())
+    }
+}
+
+/// Durée au-delà de laquelle un envoi qui rend toujours `WouldBlock` est abandonné.
+pub const SEND_RETRY_LIMIT: Duration = Duration::from_millis(100);
+
+/// Envoi d'un datagramme sur une socket dont un autre fil peut basculer le mode non
+/// bloquant (voir [`Burst`]) : `WouldBlock` signifie alors « tampon d'envoi plein »,
+/// pas « perte acceptée ». L'envoi est repris, d'abord en cédant le processeur, puis
+/// par pauses de 50 µs, jusqu'à ce que le noyau l'accepte, comme l'aurait fait un
+/// envoi bloquant ; au-delà de [`SEND_RETRY_LIMIT`], l'erreur est rendue et le
+/// datagramme perdu, comme sur UDP. Les autres erreurs sont rendues telles quelles.
+pub fn send_retrying<F: FnMut() -> io::Result<usize>>(mut send: F) -> io::Result<usize> {
+    let mut deadline = None;
+    let mut tries = 0u32;
+    loop {
+        match send() {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let now = Instant::now();
+                if now >= *deadline.get_or_insert(now + SEND_RETRY_LIMIT) {
+                    return Err(e);
+                }
+                tries += 1;
+                if tries <= 16 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(Duration::from_micros(50));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            other => return other,
+        }
     }
 }
 
@@ -485,6 +521,51 @@ mod tests {
         assert!(read_preamble(&mut Cursor::new(b"IKETCP".to_vec())).is_ok());
         assert!(read_preamble(&mut Cursor::new(b"IKETCQ".to_vec())).is_err());
         assert!(read_preamble(&mut Cursor::new(b"IKE".to_vec())).is_err());
+    }
+
+    #[test]
+    fn send_retrying_waits_through_would_block() {
+        // trois refus « tampon plein », puis l'envoi passe : une seule réussite
+        let mut calls = 0;
+        let sent = send_retrying(|| {
+            calls += 1;
+            if calls <= 3 {
+                Err(io::ErrorKind::WouldBlock.into())
+            } else {
+                Ok(5)
+            }
+        });
+        assert_eq!(sent.unwrap(), 5);
+        assert_eq!(calls, 4);
+        // interruption par un signal : reprise
+        let mut calls = 0;
+        let sent = send_retrying(|| {
+            calls += 1;
+            if calls == 1 {
+                Err(io::ErrorKind::Interrupted.into())
+            } else {
+                Ok(1)
+            }
+        });
+        assert_eq!(sent.unwrap(), 1);
+        // autre erreur : rendue aussitôt, sans reprise
+        let mut calls = 0;
+        let err = send_retrying(|| {
+            calls += 1;
+            Err(io::ErrorKind::ConnectionRefused.into())
+        })
+        .unwrap_err();
+        assert_eq!((err.kind(), calls), (io::ErrorKind::ConnectionRefused, 1));
+    }
+
+    #[test]
+    fn send_retrying_gives_up_after_limit() {
+        let start = Instant::now();
+        let err = send_retrying(|| Err(io::ErrorKind::WouldBlock.into())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        let waited = start.elapsed();
+        assert!(waited >= SEND_RETRY_LIMIT, "{waited:?}");
+        assert!(waited < SEND_RETRY_LIMIT * 10, "{waited:?}");
     }
 
     #[test]
