@@ -322,49 +322,61 @@ table_decl(const char *line, size_t len, struct ctx *c)
 	return (1);
 }
 
+/*
+ * Identifiant numérique en tête de [*p, end) : décimal, sans zéro de tête, de 0 à
+ * 4294967295 (dix chiffres au plus). Avance *p ; retourne 0 s'il n'y en a pas.
+ */
+static int
+anchor_id(const char **p, const char *end)
+{
+	const char *s = *p;
+	unsigned long long v = 0;
+	size_t n = 0;
+
+	while (s + n < end && s[n] >= '0' && s[n] <= '9' && n < 11) {
+		v = v * 10 + (unsigned long long)(s[n] - '0');
+		n++;
+	}
+	if (n == 0 || n > 10 || (n > 1 && s[0] == '0') || v > 4294967295ULL)
+		return (0);
+	*p = s + n;
+	return (1);
+}
+
+/* Mot littéral en tête de [*p, end) ; avance *p. */
+static int
+anchor_lit(const char **p, const char *end, const char *lit)
+{
+	size_t n = strlen(lit);
+
+	if ((size_t)(end - *p) < n || memcmp(*p, lit, n) != 0)
+		return (0);
+	*p += n;
+	return (1);
+}
+
+/*
+ * Chemins admis, en identifiants numériques seulement (ADR-0034, révision du
+ * 2026-12-24) :
+ *   cloison/enclaves/<id>/tunnels/<id>                       tunnel
+ *   cloison/enclaves/<id>/perimeters/<id>/probes/<id>        sonde du tunnel
+ */
 int
 pfd_anchor_ok(const char *s, size_t len, enum pfd_kind *kind)
 {
-	static const char root[] = "cloison/";
-	const char *p, *end = s + len, *slash;
-	size_t i, n;
+	const char *p = s, *end = s + len;
 
-	if (len > PFD_ANCHOR_MAX || len < sizeof(root) - 1 ||
-	    memcmp(s, root, sizeof(root) - 1) != 0)
+	if (len > PFD_ANCHOR_MAX || !anchor_lit(&p, end, "cloison/enclaves/") ||
+	    !anchor_id(&p, end))
 		return (0);
-	/* Enclave : [a-z][a-z0-9_-]{0,31}. */
-	p = s + sizeof(root) - 1;
-	slash = memchr(p, '/', (size_t)(end - p));
-	if (slash == NULL)
-		return (0);
-	n = (size_t)(slash - p);
-	if (n < 1 || n > 32 || p[0] < 'a' || p[0] > 'z')
-		return (0);
-	for (i = 1; i < n; i++)
-		if (!((p[i] >= 'a' && p[i] <= 'z') ||
-		    (p[i] >= '0' && p[i] <= '9') || p[i] == '_' || p[i] == '-'))
-			return (0);
-	p = slash + 1;
-	if ((size_t)(end - p) > 7 && memcmp(p, "tunnel/", 7) == 0) {
+	if (anchor_lit(&p, end, "/tunnels/")) {
 		*kind = PFD_TUNNEL;
-		p += 7;
-	} else if ((size_t)(end - p) > 6 && memcmp(p, "sonde/", 6) == 0) {
+	} else if (anchor_lit(&p, end, "/perimeters/") && anchor_id(&p, end) &&
+	    anchor_lit(&p, end, "/probes/")) {
 		*kind = PFD_PROBE;
-		p += 6;
 	} else
 		return (0);
-	/* UUID canonique, en minuscules. */
-	if (end - p != 36)
-		return (0);
-	for (i = 0; i < 36; i++) {
-		if (i == 8 || i == 13 || i == 18 || i == 23) {
-			if (p[i] != '-')
-				return (0);
-		} else if (!((p[i] >= '0' && p[i] <= '9') ||
-		    (p[i] >= 'a' && p[i] <= 'f')))
-			return (0);
-	}
-	return (1);
+	return (anchor_id(&p, end) && p == end);
 }
 
 /* Ligne de commentaire : ignorée, jamais transmise à pfctl. */

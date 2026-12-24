@@ -6,8 +6,8 @@
 #   doas sh cloison_pfd/test_functional.sh <racine du dépôt>
 # Après « make » (ci/check.sh). Le module pf est chargé s'il ne l'est pas, sans
 # activer le filtrage ; il n'est pas déchargé. Le test n'écrit que sous l'ancre
-# cloison/pfdtest et la vide à la fin. La limite des ancres est remise à sa valeur
-# de départ.
+# cloison/enclaves/64998 et la vide à la fin. La limite des ancres est remise à
+# sa valeur de départ.
 set -u
 
 ROOT=${1:-$PWD}
@@ -16,13 +16,12 @@ DATA=$ROOT/cloison_pfd/testdata
 DIR=/tmp/pfd-test
 SOCK=$DIR/pfd.sock
 API=nobody
-U1=0b6f2c1e-4d3a-4f5b-9c2d-1e0f3a4b5c6d
-U2=c3e5a7b9-1d2f-4a6b-8c0d-2e4f6a8b0c1d
-U3=f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a5b
-T1=cloison/pfdtest/tunnel/$U1
-T2=cloison/pfdtest/tunnel/$U2
-T3=cloison/pfdtest/tunnel/$U3
-P1=cloison/pfdtest/sonde/$U1
+# Enclave et Perimeter de test : identifiants hors de toute plage réelle.
+E=cloison/enclaves/64998
+T1=$E/tunnels/41
+T2=$E/tunnels/43
+T3=$E/tunnels/44
+P1=$E/perimeters/64997/probes/41
 fail=0
 n=0
 
@@ -102,7 +101,7 @@ check "REPLACE : règles intactes" "$(rules $T1)" 6
 check "REPLACE d'une table absente" "$(ask "REPLACE $T1 tun_autre" "$DIR/pfx")" "REFUSE no-such-table"
 check "table absente : non créée" "$(table $T1 tun_autre)" ""
 check "REPLACE dans une ancre absente" \
-    "$(ask "REPLACE cloison/pfdtest/tunnel/7a1d9e3f-2b4c-4d6e-8f0a-1b2c3d4e5f60 tun_x" "$DIR/pfx")" \
+    "$(ask "REPLACE $E/tunnels/42 tun_x" "$DIR/pfx")" \
     "REFUSE no-such-table"
 
 # Overload : purge.
@@ -116,7 +115,10 @@ esac
 printf 'pass in quick all\n' > "$DIR/bad"
 check "règle hors générateur" "$(ask "LOAD $T3" "$DIR/bad")" "REFUSE rule-not-generated"
 check "ancre intacte après refus" "$(rules $T3)" 2
-check "ancre hors de cloison/" "$(ask "FLUSH autre/$U1")" "REFUSE bad-anchor"
+check "ancre hors de cloison/" "$(ask "FLUSH autre/enclaves/64998/tunnels/41")" "REFUSE bad-anchor"
+check "ancre désignée par un UUID" \
+    "$(ask "FLUSH $E/tunnels/0b6f2c1e-4d3a-4f5b-9c2d-1e0f3a4b5c6d")" "REFUSE bad-anchor"
+check "ancre de l'Enclave entière" "$(ask "FLUSH $E")" "REFUSE bad-anchor"
 check "racine" "$(ask "FLUSH cloison")" "REFUSE bad-anchor"
 check "verbe inconnu" "$(ask "RELOAD $T1")" "REFUSE bad-request"
 check "appelant autre que l'API" "$(printf 'FLUSH %s\n' "$T3" | nc -N -U $SOCK 2>/dev/null)" ""
@@ -136,7 +138,7 @@ done
 check "FLUSH : alias supprimé" "$(table $T1 tun_paris_lyon)" ""
 check "FLUSH d'une ancre déjà vide" "$(ask "FLUSH $T1")" "OK"
 check "FLUSH d'une ancre jamais chargée" \
-    "$(ask "FLUSH cloison/pfdtest/tunnel/7a1d9e3f-2b4c-4d6e-8f0a-1b2c3d4e5f60")" "OK"
+    "$(ask "FLUSH $E/tunnels/42")" "OK"
 
 kill -0 "$pid" 2>/dev/null || { echo "ÉCHEC : le démon s'est arrêté"; fail=1; }
 if [ "$fail" = 0 ]; then

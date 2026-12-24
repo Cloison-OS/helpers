@@ -14,8 +14,8 @@
 #include "pfd_proto.h"
 
 #define U	"0b6f2c1e-4d3a-4f5b-9c2d-1e0f3a4b5c6d"
-#define TUN	"cloison/edge/tunnel/" U
-#define PROBE	"cloison/edge/sonde/" U
+#define TUN	"cloison/enclaves/2/tunnels/41"
+#define PROBE	"cloison/enclaves/2/perimeters/1/probes/41"
 #define L	"198.51.100.1"
 
 static int failures;
@@ -102,25 +102,50 @@ test_reference(const char *dir)
 static void
 test_anchor(void)
 {
+	static const char *const good[] = {
+		"cloison/enclaves/0/tunnels/1",		/* Enclave system */
+		"cloison/enclaves/2/tunnels/41",
+		"cloison/enclaves/99999/tunnels/99999",
+		"cloison/enclaves/0/perimeters/0/probes/0",
+		"cloison/enclaves/99999/perimeters/99999/probes/99999",
+		"cloison/enclaves/4294967295/tunnels/4294967295",
+		NULL
+	};
 	static const char *const bad[] = {
-		"", "cloison", "cloison/edge", "cloison/edge/tunnel/",
-		"cloison/edge/tunnel/" U "/x", "cloison/edge/tunnel/*",
-		"cloison/Edge/tunnel/" U, "cloison/1dge/tunnel/" U,
-		"cloison//tunnel/" U, "cloison/edge/perimeter/" U,
-		"autre/edge/tunnel/" U, "cloison/edge/tunnel/../" U,
-		"cloison/edge/tunnel/0B6F2C1E-4d3a-4f5b-9c2d-1e0f3a4b5c6d",
-		"cloison/edge/tunnel/0b6f2c1e04d3a-4f5b-9c2d-1e0f3a4b5c6d",
-		/* 64 octets : au-delà de ce que pfctl -a admet */
-		"cloison/abcdefghijkl/tunnel/" U,
+		"", "cloison", "cloison/enclaves", "cloison/enclaves/2",
+		"cloison/enclaves/2/tunnels", "cloison/enclaves/2/tunnels/",
+		"cloison/enclaves/2/tunnels/41/x", "cloison/enclaves/2/tunnels/*",
+		"cloison/enclaves/*/tunnels/41", "cloison/enclaves//tunnels/41",
+		"cloison/enclaves/02/tunnels/41", "cloison/enclaves/2/tunnels/041",
+		"cloison/enclaves/2/tunnels/00", "cloison/enclaves/-2/tunnels/41",
+		"cloison/enclaves/2/tunnels/+41", "cloison/enclaves/2/tunnels/4 1",
+		"cloison/enclaves/2/tunnels/0x29", "cloison/enclaves/2/tunnels/41 ",
+		"cloison/enclaves/4294967296/tunnels/41",
+		"cloison/enclaves/2/tunnels/12345678901",
+		"cloison/enclaves/edge/tunnels/41",
+		"cloison/enclaves/2/tunnels/" U,	/* UUID : jamais dans un chemin */
+		"cloison/edge/tunnel/" U, "cloison/edge/sonde/" U,
+		"cloison/enclaves/2/tunnel/41", "cloison/enclaves/2/probes/41",
+		"cloison/enclaves/2/perimeters/1", "cloison/enclaves/2/perimeters/1/probes",
+		"cloison/enclaves/2/perimeters/1/probes/",
+		"cloison/enclaves/2/perimeters/1/tunnels/41",
+		"cloison/enclaves/2/perimeters//probes/41",
+		"cloison/enclaves/2/perimeters/1/probes/41/x",
+		"cloison/enclaves/2/tunnels/../tunnels/41",
+		"autre/enclaves/2/tunnels/41", "Cloison/enclaves/2/tunnels/41",
+		/* 67 octets : au-delà de ce que pfctl -a admet */
+		"cloison/enclaves/4294967295/perimeters/4294967295/probes/4294967295",
 		NULL
 	};
 	enum pfd_kind k;
 	int i;
 
+	for (i = 0; good[i] != NULL; i++)
+		expect(good[i], pfd_anchor_ok(good[i], strlen(good[i]), &k), 1);
 	for (i = 0; bad[i] != NULL; i++)
 		expect(bad[i], pfd_anchor_ok(bad[i], strlen(bad[i]), &k), 0);
-	expect("enclave de 11 caractères",
-	    pfd_anchor_ok("cloison/abcdefghijk/tunnel/" U, 63, &k), 1);
+	expect("sonde : type", pfd_anchor_ok(PROBE, strlen(PROBE), &k) && k == PFD_PROBE, 1);
+	expect("NUL dans le chemin", pfd_anchor_ok("cloison/enclaves/2\0/tunnels/41", 30, &k), 0);
 	expect("table", pfd_table_ok("tun_a_9", 7, "tun_"), 1);
 	expect("table sans nom", pfd_table_ok("tun_", 4, "tun_"), 0);
 	expect("table d'un autre préfixe", pfd_table_ok("ovl_a", 5, "tun_"), 0);
@@ -275,7 +300,8 @@ test_verbs(void)
 	expect("FLUSH avec corps", parse("FLUSH " TUN "\nx\n"), -1);
 	expect("FLUSH sans ancre", parse("FLUSH\n"), -1);
 	expect("FLUSH de tout", parse("FLUSH cloison\n"), -1);
-	expect("FLUSH par motif", parse("FLUSH cloison/edge/tunnel/*\n"), -1);
+	expect("FLUSH par motif", parse("FLUSH cloison/enclaves/2/tunnels/*\n"), -1);
+	expect("FLUSH de l'Enclave", parse("FLUSH cloison/enclaves/2\n"), -1);
 	expect("deux ancres", parse("FLUSH " TUN " " TUN "\n"), -1);
 
 	expect("REPLACE", parse("REPLACE " TUN " tun_a\n192.0.2.0/28\n203.0.113.10/32\n"), 0);

@@ -40,9 +40,12 @@ chevauchent jamais.
 
 ## Ce qui est admis
 
-- **Ancres** : `cloison/<enclave>/tunnel/<uuid>` (couche chiffrée) et
-  `cloison/<enclave>/sonde/<uuid>` (sonde, Perimeter `default`), 63 caractères au plus.
-  Jamais la racine, jamais un motif.
+- **Ancres**, en identifiants numériques seulement (ADR-0034, révision du 2026-12-24) :
+  `cloison/enclaves/<id>/tunnels/<id>` (couche chiffrée) et
+  `cloison/enclaves/<id>/perimeters/<id>/probes/<id du tunnel>` (sonde, sous le
+  Perimeter `default`). Identifiants décimaux sans zéro de tête, de 0 à 4294967295 ;
+  63 caractères au plus. Jamais un UUID, jamais la racine ni un nœud intermédiaire,
+  jamais un motif.
 - **Tables** : `tun_…` (alias des sources) et `ovl_…` (sources abusives), en
   `[a-z0-9_]`, 31 caractères au plus. `REPLACE` ne vise qu'un alias, `EXPIRE` qu'une
   table `ovl_`.
@@ -76,7 +79,9 @@ chevauchent jamais.
 ## Relevés sur FreeBSD 15.2 qui fixent ces choix
 
 - `pfctl -a` copie le chemin entier de l'ancre dans un nom de 64 octets : au-delà de
-  63 caractères, « pfctl: pfctl_rules: strlcpy ».
+  63 caractères, « pfctl: pfctl_rules: strlcpy ». Un UUID en prend 36 : d'où les
+  chemins en identifiants numériques, 52 caractères au pire avec des identifiants de
+  cinq chiffres.
 - `pfctl -a <ancre> -F all` échoue quand l'ancre n'a pas de table : pf supprime l'ancre
   dès qu'elle est vide, et le vidage des tables ne la trouve plus. D'où trois appels, le
   dernier seulement si `pfctl -a <ancre> -sT` trouve encore l'ancre.
@@ -99,7 +104,7 @@ chevauchent jamais.
   l'appliance. Il charge le module pf sans activer le filtrage, lance le démon et
   vérifie dans pf l'effet de chaque requête : chargement, remplacement atomique, alias,
   purge, limite, vidage, refus, appelant autre que l'API. Il n'écrit que sous
-  `cloison/pfdtest`. La CI le lance après `ci/check.sh`.
+  `cloison/enclaves/64998`. La CI le lance après `ci/check.sh`.
 - Le dépôt cloisonos porte le test de bout en bout : générateur, résolution DNS,
   `cloison-pfd` et pf réels (`test/e2e`, `TestPfd`).
 

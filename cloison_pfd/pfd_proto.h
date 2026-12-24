@@ -45,8 +45,9 @@ enum pfd_verb {
 };
 
 enum pfd_kind {
-	PFD_TUNNEL,	/* cloison/<enclave>/tunnel/<uuid> : couche chiffrée */
-	PFD_PROBE	/* cloison/<enclave>/sonde/<uuid> : Perimeter default */
+	PFD_TUNNEL,	/* cloison/enclaves/<id>/tunnels/<id> : couche chiffrée */
+	/* cloison/enclaves/<id>/perimeters/<id>/probes/<id> : Perimeter default */
+	PFD_PROBE
 };
 
 struct pfd_req {
