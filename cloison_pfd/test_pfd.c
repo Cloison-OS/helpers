@@ -253,13 +253,12 @@ static void
 test_too_many(void)
 {
 	static char buf[8192];
-	size_t len;
 	int i;
 
-	len = strlcpy(buf, "LOAD " TUN "\n" ALIAS, sizeof(buf));
+	strlcpy(buf, "LOAD " TUN "\n" ALIAS, sizeof(buf));
 	for (i = 0; i < PFD_RULES_MAX; i++)
-		len += (size_t)snprintf(buf + len, sizeof(buf) - len,
-		    "pass in quick inet proto esp from <tun_a> to " L " keep state\n");
+		strlcat(buf, "pass in quick inet proto esp from <tun_a> to " L
+		    " keep state\n", sizeof(buf));
 	expect("16 règles", parse(buf), 0);
 	strlcat(buf, "pass in quick inet proto esp from <tun_a> to " L " keep state\n",
 	    sizeof(buf));
