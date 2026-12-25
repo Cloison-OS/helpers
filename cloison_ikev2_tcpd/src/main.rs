@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause
 //
-//   cloison-ikev2-tcpd client --listen 127.0.0.1:14500 --gateway vpn.example.org
+//   cloison-ikev2-tcpd client --listen 127.0.0.1:14500 --gateway vpn.example.org [--charon 127.0.0.1:14601]
 //   cloison-ikev2-tcpd server --listen 0.0.0.0 --charon 127.0.0.1:4500 --source 127.0.0.2 [--max-conns 256] [--max-per-origin 8] [--idle 120]
 //
 // --source : adresse d'où le serveur parle à charon, distincte de celle de charon
 // (voir server.rs) ; sur la passerelle, un alias de lo0.
+// --charon (client, facultatif) : adresse UDP de charon, en boucle locale. La socket
+// du relais lui est alors connectée : tout autre émetteur local est écarté par le
+// noyau. Sans cette option, l'adresse de charon est apprise des datagrammes reçus.
 //
 // Ports TCP par défaut : le client vise 443, le plus utilisé pour IKEv2 sur TCP (il
 // traverse les réseaux qui ne laissent passer que HTTPS) ; le serveur écoute sur 4500,
@@ -62,8 +65,23 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             let gateway = tcp_addr(args, "--gateway", CLIENT_TCP_PORT)?;
             let udp = UdpSocket::bind(listen).map_err(|e| format!("écoute {listen} : {e}"))?;
-            eprintln!("cloison-ikev2-tcpd: client, UDP {listen} -> TCP {gateway}");
-            cloison_ikev2_tcpd::client::serve(udp, gateway).map_err(|e| e.to_string())
+            match arg(args, "--charon") {
+                Some(_) => {
+                    let charon = addr(args, "--charon")?;
+                    if !charon.ip().is_loopback() {
+                        return Err("--charon doit être une adresse de boucle locale".into());
+                    }
+                    eprintln!(
+                        "cloison-ikev2-tcpd: client, UDP {listen} -> TCP {gateway}, charon à {charon} seulement"
+                    );
+                    cloison_ikev2_tcpd::client::serve_pinned(udp, gateway, charon)
+                        .map_err(|e| e.to_string())
+                }
+                None => {
+                    eprintln!("cloison-ikev2-tcpd: client, UDP {listen} -> TCP {gateway}");
+                    cloison_ikev2_tcpd::client::serve(udp, gateway).map_err(|e| e.to_string())
+                }
+            }
         }
         Some("server") => {
             let listen = tcp_addr(args, "--listen", SERVER_TCP_PORT)?;

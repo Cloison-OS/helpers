@@ -26,19 +26,17 @@
 // délai d'écriture vers un client qui ne lit plus.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io;
+use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::{read_frame, read_preamble, write_frame};
+use crate::{is_nat_keepalive, read_preamble, send_retrying, Burst, FrameBatch, FrameReader};
 
 /// Délai de réception du préambule.
 pub const PREAMBLE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Tampon de lecture du flux TCP du client.
-const READ_BUFFER: usize = 64 * 1024;
 /// Délai d'écriture vers le client : au-delà, la session est close.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Délai d'inactivité par défaut : quatre fois la DPD (30 s) des profils CloisonOS.
@@ -445,19 +443,25 @@ fn relay_with(
     );
     let idle = cfg.idle;
     let upstream = thread::spawn(move || {
-        let mut buf = vec![0u8; 65536];
+        // Les datagrammes déjà reçus par le noyau partent en une seule écriture TCP :
+        // le lot ne retient rien, il ne prend que ce qui est là (voir `Burst`).
+        let mut batch = FrameBatch::new();
+        let mut burst = Burst::new();
         while !up_stop.load(Ordering::SeqCst) {
-            match up_udp.recv(&mut buf) {
-                Ok(0) => continue,
+            match up_udp.recv(batch.slot()) {
+                // keepalive NAT-T de charon : inutile sur TCP, jamais relayé ; en
+                // rafale, le lot continue de grossir
+                Ok(n) if n == 0 || is_nat_keepalive(batch.pending(n)) => continue,
                 Ok(n) => {
-                    if write_frame(&mut up_tcp, &buf[..n]).is_err() {
+                    if batch.push(n).is_err() {
                         break;
                     }
-                    up_act.touch();
-                    up_cnt.to_client.fetch_add(1, Ordering::Relaxed);
-                    up_cnt
-                        .bytes_to_client
-                        .fetch_add(n as u64, Ordering::Relaxed);
+                    if !burst.active() && burst.arrival(&up_udp).is_err() {
+                        break;
+                    }
+                    if burst.active() && !batch.is_full() {
+                        continue; // d'autres datagrammes sont peut-être déjà là
+                    }
                 }
                 Err(e)
                     if matches!(
@@ -465,37 +469,86 @@ fn relay_with(
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) =>
                 {
-                    if up_act.idle_for() >= idle {
-                        up_idle.store(true, Ordering::SeqCst);
-                        break;
+                    if !burst.active() {
+                        // délai de lecture écoulé sans datagramme
+                        if up_act.idle_for() >= idle {
+                            up_idle.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                        continue;
+                    }
+                    if batch.is_empty() {
+                        // plus rien en attente : retour à l'attente bloquante
+                        if burst.leave(&up_udp).is_err() {
+                            break;
+                        }
+                        continue;
                     }
                 }
                 Err(_) => break,
             }
+            if batch.is_empty() {
+                continue;
+            }
+            if up_tcp.write_all(batch.bytes()).is_err() {
+                break;
+            }
+            up_act.touch();
+            up_cnt
+                .to_client
+                .fetch_add(batch.frames() as u64, Ordering::Relaxed);
+            up_cnt
+                .bytes_to_client
+                .fetch_add(batch.payload_len() as u64, Ordering::Relaxed);
+            // un seul datagramme : la rafale est finie
+            if batch.frames() == 1 && burst.leave(&up_udp).is_err() {
+                break;
+            }
+            batch.clear();
         }
+        // la socket retourne à la réserve en mode bloquant
+        let _ = burst.leave(&up_udp);
         // client parti, inactivité ou charon injoignable : la lecture TCP de
         // l'autre fil cesse
         let _ = up_tcp.shutdown(std::net::Shutdown::Both);
     });
 
-    // client → charon. Lecture tamponnée : une trame demande sinon deux appels
-    // système (en-tête, puis contenu).
-    let mut reader =
-        io::BufReader::with_capacity(READ_BUFFER, tcp.try_clone().map_err(|e| (local, e))?);
+    // client → charon. Une lecture du flux apporte toutes les trames que le noyau
+    // tient ; chacune redevient un datagramme, sans allocation ni copie.
+    let mut reader = FrameReader::new();
     let result = loop {
-        match read_frame(&mut reader) {
-            Ok(Some(frame)) => {
-                if let Err(e) = udp.send(&frame) {
-                    break Err(e);
-                }
-                activity.touch();
-                counters.to_charon.fetch_add(1, Ordering::Relaxed);
-                counters
-                    .bytes_to_charon
-                    .fetch_add(frame.len() as u64, Ordering::Relaxed);
-            }
-            Ok(None) => break Ok("fermée par le client".to_string()),
+        match reader.fill(&mut &tcp) {
+            Ok(true) => {}
+            Ok(false) => break Ok("fermée par le client".to_string()),
             Err(e) => break Err(e),
+        }
+        let (mut frames, mut bytes) = (0u64, 0u64);
+        let outcome = loop {
+            match reader.buffered() {
+                Ok(Some(frame)) => {
+                    // la socket peut être en rafale dans l'autre sens (mode non
+                    // bloquant partagé) : l'envoi attend comme en mode bloquant
+                    match send_retrying(|| udp.send(frame)) {
+                        Ok(_) => {}
+                        // tampon d'envoi plein au-delà de SEND_RETRY_LIMIT : perdu,
+                        // comme sur UDP
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                        Err(e) => break Err(e),
+                    }
+                    frames += 1;
+                    bytes += frame.len() as u64;
+                }
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(e),
+            }
+        };
+        if frames > 0 {
+            activity.touch();
+            counters.to_charon.fetch_add(frames, Ordering::Relaxed);
+            counters.bytes_to_charon.fetch_add(bytes, Ordering::Relaxed);
+        }
+        if let Err(e) = outcome {
+            break Err(e);
         }
     };
     let _ = tcp.shutdown(std::net::Shutdown::Both);

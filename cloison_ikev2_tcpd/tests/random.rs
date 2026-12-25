@@ -13,7 +13,9 @@ use std::thread;
 use std::time::Duration;
 
 use cloison_ikev2_tcpd::server::Config;
-use cloison_ikev2_tcpd::{encode, read_frame, read_preamble, MAX_PAYLOAD, PREAMBLE};
+use cloison_ikev2_tcpd::{
+    encode, read_frame, read_preamble, FrameBatch, FrameReader, MAX_PAYLOAD, PREAMBLE,
+};
 
 /// Générateur xorshift64* : suffisant pour des essais, sans dépendance.
 struct Rng(u64);
@@ -150,6 +152,111 @@ fn random_bytes_never_panic() {
                 Err(_) => break,
             }
         }
+    }
+}
+
+/// Suite des trames d'un flux, puis sa fin : propre (`None`) ou la nature de l'erreur.
+type Outcome = (Vec<Vec<u8>>, Option<io::ErrorKind>);
+
+fn frames_by_read_frame(r: &mut impl Read) -> Outcome {
+    let mut frames = Vec::new();
+    loop {
+        match read_frame(r) {
+            Ok(Some(f)) => frames.push(f),
+            Ok(None) => return (frames, None),
+            Err(e) => return (frames, Some(e.kind())),
+        }
+    }
+}
+
+fn frames_by_frame_reader(r: &mut impl Read) -> Outcome {
+    let mut reader = FrameReader::new();
+    let mut frames = Vec::new();
+    loop {
+        match reader.read(r) {
+            Ok(Some(f)) => frames.push(f.to_vec()),
+            Ok(None) => return (frames, None),
+            Err(e) => return (frames, Some(e.kind())),
+        }
+    }
+}
+
+/// `FrameReader` (tampon réutilisé, utilisé par les relais) rend exactement ce que
+/// rend `read_frame` (référence, une allocation par trame) : mêmes trames, même fin,
+/// quel que soit le découpage du flux, sur des flux valides, tronqués ou corrompus.
+#[test]
+fn random_frame_reader_matches_read_frame() {
+    let seed = seed() ^ 0x3C3C;
+    let mut rng = Rng::new(seed);
+    for i in 0..iters(400) {
+        let mut stream = Vec::new();
+        let mut sent = Vec::new();
+        for _ in 0..rng.range(0, 8) {
+            let n = rng.payload_len();
+            let p = rng.bytes(n);
+            stream.extend(encode(&p).unwrap());
+            sent.push(p);
+        }
+        // un essai sur trois est valide ; sinon le flux est tronqué, ou suivi
+        // d'octets quelconques
+        let valid = match rng.range(0, 2) {
+            0 => true,
+            1 => {
+                let keep = rng.range(0, stream.len());
+                stream.truncate(keep);
+                false
+            }
+            _ => {
+                let n = rng.range(1, 300);
+                stream.extend(rng.bytes(n));
+                false
+            }
+        };
+        let chunked = |rng: &mut Rng| Chunked {
+            data: &stream,
+            pos: 0,
+            rng: Rng::new(rng.next()),
+        };
+        let reference = frames_by_read_frame(&mut chunked(&mut rng));
+        let by_reader = frames_by_frame_reader(&mut chunked(&mut rng));
+        let whole = frames_by_frame_reader(&mut Cursor::new(&stream[..]));
+        assert_eq!(
+            by_reader, reference,
+            "graine {seed}, essai {i} : par morceaux"
+        );
+        assert_eq!(whole, reference, "graine {seed}, essai {i} : d'un bloc");
+        if valid {
+            assert_eq!(reference, (sent, None), "graine {seed}, essai {i}");
+        }
+    }
+}
+
+/// Un lot de datagrammes aléatoires est exactement la suite de leurs trames, et se
+/// relit trame par trame.
+#[test]
+fn random_batches_are_frames_end_to_end() {
+    let seed = seed() ^ 0xC3C3;
+    let mut rng = Rng::new(seed);
+    let mut batch = FrameBatch::new();
+    for i in 0..iters(300) {
+        let mut expected = Vec::new();
+        let mut sent = Vec::new();
+        for _ in 0..rng.range(1, 60) {
+            if batch.is_full() {
+                break;
+            }
+            let n = rng.payload_len();
+            let p = rng.bytes(n);
+            batch.slot()[..n].copy_from_slice(&p);
+            batch.push(n).unwrap();
+            expected.extend(encode(&p).unwrap());
+            sent.push(p);
+        }
+        assert_eq!(batch.bytes(), &expected[..], "graine {seed}, essai {i}");
+        assert_eq!(batch.frames(), sent.len(), "graine {seed}, essai {i}");
+        let relu = frames_by_read_frame(&mut Cursor::new(batch.bytes()));
+        assert_eq!(relu, (sent, None), "graine {seed}, essai {i}");
+        batch.clear(); // le tampon est réutilisé d'un essai à l'autre
     }
 }
 

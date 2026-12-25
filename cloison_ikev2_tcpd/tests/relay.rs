@@ -249,3 +249,304 @@ fn stale_datagram_not_delivered_to_next_client() {
         }
     }
 }
+
+/// Monte la chaîne complète (relais client, relais serveur, faux charon de la passerelle
+/// qui renvoie chaque datagramme préfixé de « R ») ; rend le faux charon du client et
+/// l'adresse UDP du relais client.
+fn chain() -> (UdpSocket, SocketAddr) {
+    let gw_charon = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let gw_addr = gw_charon.local_addr().unwrap();
+    thread::spawn(move || {
+        let mut buf = [0u8; 65536];
+        let mut reply = Vec::new();
+        while let Ok((n, from)) = gw_charon.recv_from(&mut buf) {
+            reply.clear();
+            reply.push(b'R');
+            reply.extend_from_slice(&buf[..n]);
+            let _ = gw_charon.send_to(&reply, from);
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_addr = listener.local_addr().unwrap();
+    thread::spawn(move || cloison_ikev2_tcpd::server::serve(listener, small(gw_addr)));
+    let relay_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let relay_addr = relay_udp.local_addr().unwrap();
+    thread::spawn(move || cloison_ikev2_tcpd::client::serve(relay_udp, tcp_addr));
+    let charon = UdpSocket::bind("127.0.0.1:0").unwrap();
+    charon
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    (charon, relay_addr)
+}
+
+/// Datagramme d'essai numéro `seq` : taille et contenu en dépendent.
+fn numbered(seq: u32) -> Vec<u8> {
+    let mut d = vec![(seq % 251) as u8; 8 + (seq as usize * 131) % 1100];
+    d[..4].copy_from_slice(&(seq + 1).to_be_bytes());
+    d
+}
+
+/// Des rafales dans les deux sens, par les deux relais : les datagrammes envoyés coup
+/// sur coup sont regroupés en une écriture TCP, mais chacun reste une trame et arrive
+/// intact, une fois, dans l'ordre. Les keepalives glissés dans une rafale ne sont pas
+/// relayés. Un datagramme isolé après une rafale n'attend pas le suivant.
+#[test]
+fn bursts_round_trip_in_order() {
+    let (charon, relay_addr) = chain();
+    let mut buf = [0u8; 65536];
+    let mut seq = 0u32;
+    for burst in [1usize, 12, 2, 12, 12, 7, 1, 1] {
+        let first = seq;
+        for k in 0..burst {
+            if k % 5 == 2 {
+                charon.send_to(&[0xFF], relay_addr).unwrap();
+            }
+            charon.send_to(&numbered(seq), relay_addr).unwrap();
+            seq += 1;
+        }
+        for s in first..seq {
+            let (n, _) = charon
+                .recv_from(&mut buf)
+                .unwrap_or_else(|e| panic!("datagramme {s} non revenu : {e}"));
+            assert_eq!(buf[0], b'R');
+            assert_eq!(&buf[1..n], &numbered(s)[..], "datagramme {s}");
+        }
+    }
+    // rien d'autre : ni keepalive relayé, ni doublon
+    charon
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    assert!(charon.recv_from(&mut buf).is_err(), "datagramme en trop");
+}
+
+/// Une rafale de charon vers un client, de tailles très diverses : le flux TCP porte
+/// une trame par datagramme, intactes et dans l'ordre, même regroupées en une écriture.
+#[test]
+fn charon_burst_is_one_frame_per_datagram() {
+    let (tcp_addr, gw_charon) = start(small);
+    let mut buf = [0u8; 64];
+    let mut t = open(tcp_addr, 1);
+    let (_, session) = gw_charon.recv_from(&mut buf).unwrap();
+    t.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let sizes = [1usize, 1400, 1400, 3, 9000, 1400, 2, 1400, 700, 1];
+    for round in 0..4u8 {
+        let datagram = |k: usize| vec![round * 16 + k as u8 + 1; sizes[k]];
+        for k in 0..sizes.len() {
+            gw_charon.send_to(&datagram(k), session).unwrap();
+        }
+        for k in 0..sizes.len() {
+            let frame = cloison_ikev2_tcpd::read_frame(&mut t)
+                .unwrap_or_else(|e| panic!("série {round}, trame {k} : {e}"))
+                .expect("flux fermé");
+            assert_eq!(frame, datagram(k), "série {round}, trame {k}");
+        }
+    }
+}
+
+/// Les keepalives NAT-T de charon (un octet 0xFF), y compris au milieu d'une rafale,
+/// n'atteignent jamais le flux TCP du client : seules les autres trames y passent.
+#[test]
+fn charon_keepalives_not_relayed() {
+    let (tcp_addr, gw_charon) = start(small);
+    let mut buf = [0u8; 64];
+    let mut t = open(tcp_addr, 1);
+    let (_, session) = gw_charon.recv_from(&mut buf).unwrap();
+    t.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    // isolé, puis glissé dans des rafales
+    gw_charon.send_to(&[0xFF], session).unwrap();
+    thread::sleep(Duration::from_millis(50));
+    for round in 0..3u8 {
+        for k in 0..8u8 {
+            if k % 3 == 1 {
+                gw_charon.send_to(&[0xFF], session).unwrap();
+            }
+            gw_charon.send_to(&[0xE0 + round, k], session).unwrap();
+        }
+        for k in 0..8u8 {
+            let frame = cloison_ikev2_tcpd::read_frame(&mut t).unwrap().unwrap();
+            assert_eq!(frame, [0xE0 + round, k], "série {round}");
+        }
+    }
+    // rien d'autre dans le flux
+    t.set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let mut rest = [0u8; 16];
+    assert!(t.read(&mut rest).is_err(), "trame en trop");
+}
+
+/// Le relais client rouvre une connexion quand la passerelle a fermé la précédente, et
+/// les réponses reviennent par la nouvelle (charon retransmet ce qui s'est perdu entre-temps).
+#[test]
+fn client_reconnects_after_gateway_close() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_addr = listener.local_addr().unwrap();
+    let (tx, accepted) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for conn in listener.incoming().map_while(Result::ok) {
+            if tx.send(conn).is_err() {
+                break;
+            }
+        }
+    });
+    let relay_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let relay_addr = relay_udp.local_addr().unwrap();
+    thread::spawn(move || cloison_ikev2_tcpd::client::serve(relay_udp, tcp_addr));
+    let charon = UdpSocket::bind("127.0.0.1:0").unwrap();
+    charon
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut buf = [0u8; 64];
+    for i in 0..3u8 {
+        // retransmission, comme charon, jusqu'à l'ouverture d'une connexion
+        let mut t = (0..20)
+            .find_map(|_| {
+                charon.send_to(&[0x10 + i, i], relay_addr).unwrap();
+                accepted.recv_timeout(Duration::from_millis(300)).ok()
+            })
+            .unwrap_or_else(|| panic!("connexion {i} non ouverte"));
+        t.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut preamble = [0u8; 6];
+        t.read_exact(&mut preamble).unwrap();
+        assert_eq!(&preamble, b"IKETCP");
+        let frame = cloison_ikev2_tcpd::read_frame(&mut t).unwrap().unwrap();
+        assert_eq!(frame, [0x10 + i, i]);
+        // la réponse revient par cette connexion
+        t.write_all(&[0, 4, 0xB0, i]).unwrap();
+        let reply = loop {
+            let (n, _) = charon.recv_from(&mut buf).unwrap();
+            if buf[0] == 0xB0 {
+                break buf[..n].to_vec();
+            }
+        };
+        assert_eq!(reply, [0xB0, i]);
+        drop(t); // la passerelle ferme : la prochaine émission doit rouvrir
+    }
+}
+
+/// Fausse passerelle : rend les connexions TCP acceptées, préambule déjà lu.
+fn fake_gateway() -> (SocketAddr, std::sync::mpsc::Receiver<TcpStream>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_addr = listener.local_addr().unwrap();
+    let (tx, accepted) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for mut conn in listener.incoming().map_while(Result::ok) {
+            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut preamble = [0u8; 6];
+            if conn.read_exact(&mut preamble).is_err() || &preamble != b"IKETCP" {
+                continue;
+            }
+            if tx.send(conn).is_err() {
+                break;
+            }
+        }
+    });
+    (tcp_addr, accepted)
+}
+
+/// Avec `--charon`, la socket du relais client est connectée à charon : un autre
+/// processus local ne peut ni injecter un datagramme vers la passerelle, ni détourner
+/// vers lui les réponses. Un datagramme reçu avant la connexion de la socket, encore
+/// en file, est écarté lui aussi.
+#[test]
+fn pinned_client_ignores_other_sources() {
+    let (tcp_addr, accepted) = fake_gateway();
+    let charon = UdpSocket::bind("127.0.0.1:0").unwrap();
+    charon
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let relay_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let relay_addr = relay_udp.local_addr().unwrap();
+    let charon_addr = charon.local_addr().unwrap();
+    let intruder = UdpSocket::bind("127.0.0.1:0").unwrap();
+    intruder
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    // avant `connect` : le datagramme reste en file
+    intruder.send_to(&[0xEE, 0], relay_addr).unwrap();
+    thread::spawn(move || {
+        cloison_ikev2_tcpd::client::serve_pinned(relay_udp, tcp_addr, charon_addr)
+    });
+    thread::sleep(Duration::from_millis(100));
+    intruder.send_to(&[0xEE, 1], relay_addr).unwrap();
+    thread::sleep(Duration::from_millis(100));
+    charon.send_to(&[0xC0, 1], relay_addr).unwrap();
+    let mut t = accepted
+        .recv_timeout(Duration::from_secs(5))
+        .expect("connexion non ouverte");
+    intruder.send_to(&[0xEE, 2], relay_addr).unwrap();
+    thread::sleep(Duration::from_millis(100));
+    charon.send_to(&[0xC0, 2], relay_addr).unwrap();
+    // seuls les datagrammes de charon atteignent la passerelle
+    for k in 1..=2u8 {
+        let frame = cloison_ikev2_tcpd::read_frame(&mut t).unwrap().unwrap();
+        assert_eq!(frame, [0xC0, k]);
+    }
+    // la réponse va à charon, pas au dernier émetteur
+    t.write_all(&[0, 4, 0xD0, 7]).unwrap();
+    let mut buf = [0u8; 64];
+    let (n, from) = charon.recv_from(&mut buf).unwrap();
+    assert_eq!((&buf[..n], from), (&[0xD0, 7][..], relay_addr));
+    assert!(intruder.recv_from(&mut buf).is_err(), "réponse détournée");
+}
+
+/// `--charon` n'accepte qu'une adresse de boucle locale.
+#[test]
+fn pinned_client_requires_loopback() {
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let gateway = "127.0.0.1:9".parse().unwrap();
+    let charon = "192.0.2.1:14601".parse().unwrap();
+    let err = cloison_ikev2_tcpd::client::serve_pinned(udp, gateway, charon).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+/// Charon absent quand une trame arrive de la passerelle : l'erreur que le système
+/// signale ensuite sur la socket (ICMP « port injoignable ») n'arrête pas le relais,
+/// qui sert charon à son retour.
+#[test]
+fn pinned_client_survives_charon_restart() {
+    let (tcp_addr, accepted) = fake_gateway();
+    let charon = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let charon_addr = charon.local_addr().unwrap();
+    let relay_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let relay_addr = relay_udp.local_addr().unwrap();
+    thread::spawn(move || {
+        cloison_ikev2_tcpd::client::serve_pinned(relay_udp, tcp_addr, charon_addr)
+    });
+    // retransmission, comme charon : sous FreeBSD, un datagramme arrivé pendant le
+    // `connect` du relais peut se perdre
+    let mut t = (0..20)
+        .find_map(|_| {
+            charon.send_to(&[0xC0, 1], relay_addr).unwrap();
+            accepted.recv_timeout(Duration::from_millis(300)).ok()
+        })
+        .expect("connexion non ouverte");
+    t.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    assert_eq!(
+        cloison_ikev2_tcpd::read_frame(&mut t).unwrap().unwrap(),
+        [0xC0, 1]
+    );
+    // charon s'arrête ; deux trames lui sont destinées entre-temps
+    drop(charon);
+    for k in 0..2u8 {
+        t.write_all(&[0, 4, 0xD0, k]).unwrap();
+        thread::sleep(Duration::from_millis(100));
+    }
+    // charon revient sur le même port
+    let charon = UdpSocket::bind(charon_addr).unwrap();
+    charon
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    charon.send_to(&[0xC0, 2], relay_addr).unwrap();
+    // les retransmissions de la première trame ont pu partir aussi
+    let frame = loop {
+        let f = cloison_ikev2_tcpd::read_frame(&mut t).unwrap().unwrap();
+        if f != [0xC0, 1] {
+            break f;
+        }
+    };
+    assert_eq!(frame, [0xC0, 2]);
+    t.write_all(&[0, 4, 0xD0, 9]).unwrap();
+    let mut buf = [0u8; 64];
+    let (n, _) = charon.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..n], &[0xD0, 9]);
+}
