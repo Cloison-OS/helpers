@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-2-Clause
 #
-# Lance ci/check.sh, puis le test fonctionnel de cloison-authd, dans une VM FreeBSD
+# Lance ci/check.sh, puis les tests fonctionnels de cloison-authd et de cloison-pfd, dans une VM FreeBSD
 # (image officielle BASIC-CLOUDINIT, empreinte SHA-512 vérifiée) sous QEMU/KVM, depuis
 # un runner Linux. Aucune action ni image tierce.
 # Usage : sh ci/freebsd-vm.sh (depuis la racine du dépôt).
@@ -91,3 +91,5 @@ git ls-files -z | xargs -0 tar -cf - | $SSH 'mkdir src && tar -C src -xf -'
 $SSH 'cd src && sh ci/check.sh'
 echo "== cloison_authd : test fonctionnel (PAM, TOTP, codes de secours, groupe)"
 $SSH 'cd src && doas python3 -I cloison_authd/test_functional.py "$PWD"'
+echo "== cloison_pfd : test fonctionnel (pf chargé sans filtrage, ancres de test)"
+$SSH 'cd src && doas sh cloison_pfd/test_functional.sh "$PWD"'

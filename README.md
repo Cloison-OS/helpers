@@ -2,7 +2,7 @@
 
 Helpers privilégiés minimaux (Rust ou C audité, Capsicum) : pf, ifconfig, jails, FIB. Dépôt séparé pour un périmètre d'audit réduit.
 
-- **Phase** : ADR-0013 décidé (2026-12-21) ; composants : `pam_cloison_totp` (TOTP et codes de secours, ADR-0029) et `cloison-authd` (vérification des identifiants pour l'API, squelette v0), `cloison-ikev2-tcpd` (relais IKEv2 et ESP sur TCP, RFC 9329, en Rust ; mode client pour le client Windows)
+- **Phase** : ADR-0013 décidé (2026-12-21) ; composants : `pam_cloison_totp` (TOTP et codes de secours, ADR-0029) et `cloison-authd` (vérification des identifiants pour l'API, squelette v0), `cloison-ikev2-tcpd` (relais IKEv2 et ESP sur TCP, RFC 9329, en Rust ; mode client pour le client Windows), `cloison-pfd` (application des règles de pare-feu automatiques par `pfctl`, ADR-0034)
 - **Visibilité recommandée** : public
 - **Contenu** : un binaire par privilège, revue renforcée (CODEOWNERS).
 

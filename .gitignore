@@ -5,4 +5,6 @@ pam_cloison_totp/cloison-totp
 pam_cloison_totp/test_totp
 cloison_authd/cloison-authd
 cloison_authd/test_authd
+cloison_pfd/cloison-pfd
+cloison_pfd/test_pfd
 cloison_ikev2_tcpd/target/
