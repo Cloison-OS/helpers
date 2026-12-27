@@ -40,7 +40,10 @@ même délai, et garde le détail pour l'audit.
   essais lancés par le réseau ne peuvent donc pas faire monter leur compteur d'échecs ni
   verrouiller leur second facteur.
 - **Pile PAM** : `pam_unix` puis `pam_cloison_totp`, tous deux `required` ; un refus ne
-  dit pas lequel a échoué. Même vérification TOTP que la console : anti-rejeu, fenêtre de
+  dit pas lequel a échoué. En tête, `pam_cloison_passphrase` (`optional`, ne décide jamais)
+  lit la phrase de passe et retire les espaces d'une phrase B29 saisie sous sa forme
+  groupée ; `pam_unix` la vérifie sans la redemander (`use_first_pass`). Le protocole ne
+  change pas : la phrase reste la première invite, le code la seconde. Même vérification TOTP que la console : anti-rejeu, fenêtre de
   ±1 période, verrouillage après 5 échecs pendant 300 s, codes de secours à usage unique.
 - **Requête** : 32 octets au plus pour le compte, 256 pour la phrase de passe, 64 pour le
   code et pour l'origine. Les caractères de contrôle sont refusés. Délai de lecture de 5 s.
@@ -56,6 +59,8 @@ même délai, et garde le détail pour l'audit.
   l'appliance. Il crée des comptes, enrôle le TOTP, envoie de vraies requêtes, puis
   supprime tout. Il vérifie :
   - phrase de passe et TOTP justes ;
+  - phrase B29 saisie avec ses espaces, sans ses espaces, fausse, et sous une forme voisine
+    (double espace, majuscules), refusée ;
   - rejeu du TOTP ;
   - phrase de passe fausse ;
   - code de secours, utilisé une fois puis réutilisé ;

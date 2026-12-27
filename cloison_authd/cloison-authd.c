@@ -16,7 +16,8 @@
  * - Seuls les membres du groupe d'administration (défaut cloison-admin) sont
  *   soumis à PAM ; les autres, compte initial compris, sont refusés avant PAM,
  *   pour que des essais par l'API ne verrouillent pas leur second facteur.
- * - Pile PAM dédiée (défaut cloison-api) : pam_unix puis pam_cloison_totp.
+ * - Pile PAM dédiée (défaut cloison-api) : pam_cloison_passphrase (phrase B29
+ *   avec ou sans ses espaces), pam_unix puis pam_cloison_totp.
  * - Reste au premier plan : supervision par daemon(8) et le script rc.
  */
 #include <sys/types.h>
