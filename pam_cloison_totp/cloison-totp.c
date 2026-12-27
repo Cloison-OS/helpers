@@ -4,7 +4,7 @@
  * cloison-totp : enrôlement TOTP d'un compte local et codes de secours
  * (ADR-0018, ADR-0026, ADR-0029).
  *
- *   cloison-totp enroll [-q] [-a sha256|sha512] [-d 6|8] <utilisateur>
+ *   cloison-totp enroll [-q | -Q rendu] [-a sha256] [-d 6|8] <utilisateur>
  *   cloison-totp recovery <utilisateur>   nouveau jeu de codes de secours
  *   cloison-totp status <utilisateur>
  *   cloison-totp unlock <utilisateur>
@@ -15,13 +15,17 @@
  * secours sont générés à l'activation, affichés une seule fois, et seule leur
  * empreinte Argon2id est conservée.
  *
- * -q : la graine est d'abord affichée en QR code texte (demi-blocs Unicode,
- * 23 lignes pour une URI courante), seule à l'écran d'une console 80 × 24 ;
- * Entrée affiche ensuite la graine en base32 et demande le premier code.
+ * -q : la graine est d'abord affichée en QR code texte, seule à l'écran : rendu
+ * ansiutf8 (demi-blocs Unicode, blanc sur noir imposé, 45 × 23 pour une URI
+ * courante, tient sur 80 × 24) ; « r » puis Entrée passe à un autre rendu (utf8,
+ * et ansi, sans Unicode, si le terminal est assez grand) ; Entrée efface l'écran,
+ * affiche la graine en base32 et demande le premier code. -Q rendu : premier rendu
+ * montré (ansiutf8, ansi, utf8).
  *
  * Journal (LOG_AUTH, format event=… clé=valeur) : enrôlement, codes refusés,
  * abandon, nouveau jeu de codes de secours, retrait. Jamais de graine ni de code.
  */
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 
 #include <err.h>
@@ -44,7 +48,8 @@ static void
 usage(void)
 {
 	fprintf(stderr,
-	    "usage: cloison-totp enroll [-q] [-a sha256|sha512] [-d 6|8] utilisateur\n"
+	    "usage: cloison-totp enroll [-q | -Q ansiutf8|ansi|utf8] [-a sha256]\n"
+	    "                          [-d 6|8] utilisateur\n"
 	    "       cloison-totp recovery|status|unlock|remove utilisateur\n");
 	exit(2);
 }
@@ -90,59 +95,83 @@ new_recovery_codes(const char *user)
 	    RECOVERY_COUNT);
 }
 
+/* Taille du terminal ; inconnue (port série, sortie redirigée) : 80 × 24. */
+static void
+term_size(int *cols, int *rows)
+{
+	struct winsize ws;
+
+	*cols = 80;
+	*rows = 24;
+	if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 &&
+	    ws.ws_row > 0) {
+		*cols = ws.ws_col;
+		*rows = ws.ws_row;
+	}
+}
+
+/* Efface l'écran et la mémoire de défilement (xterm, vt), sur un terminal seulement. */
+static void
+clear_screen(void)
+{
+	if (isatty(STDOUT_FILENO))
+		fputs("\033[H\033[2J\033[3J", stdout);
+}
+
 /*
- * QR code de l'URI otpauth:// : libellé et secret comme l'URI affichée, sans les
- * paramètres par défaut (6 chiffres, 30 s) pour tenir en version 6, soit 23 lignes
- * avec la marge : le code reste entier sur une console 80 × 24. Le secret base32
- * (majuscules et chiffres) passe en segment alphanumérique, plus compact. Si le
- * nom d'hôte est long, le paramètre issuer est retiré (le libellé « CloisonOS: »
- * porte déjà l'émetteur). Tampons effacés après l'affichage.
+ * QR code de l'URI otpauth:// (qr_otpauth), seul à l'écran, l'invite sur la dernière
+ * ligne. La version est choisie pour que le rendu ansiutf8, marge de la norme comprise
+ * (4 modules), tienne dans le terminal : 45 colonnes × 23 lignes sur 80 × 24 pour un
+ * compte et un nom d'hôte courants (version 5). Les rendus proposés sont ceux qui
+ * tiennent, la marge réduite au besoin jusqu'à 2 modules ; ansiutf8 et utf8 restent
+ * proposés même trop grands (paramètres non par défaut), ansi seulement s'il
+ * tient ou s'il est demandé (-Q ansi). « r » puis Entrée passe au rendu suivant ;
+ * Entrée seule efface l'écran et passe à la graine en base32. Tampons effacés.
  */
 static void
 show_qr(const char *user, const char *host, const char *b32,
-    const struct totp_seed *seed)
+    const struct totp_seed *seed, enum qr_render first)
 {
-	char prefix[600], suffix[128], line[16];
-	struct qr_segment seg[3];
+	struct qr_otpauth o = { user, host, totp_alg_name(seed->alg), seed->digits,
+	    seed->period, b32 };
+	enum qr_render avail[QR_RENDER_COUNT];
+	int quiet[QR_RENDER_COUNT];
+	char line[16];
 	struct qr q;
-	int n, issuer;
+	int cols, rows, i, k, navail = 0, cur = 0, fit;
 
-	n = snprintf(prefix, sizeof(prefix), "otpauth://totp/CloisonOS:%s@%s?secret=",
-	    user, host);
-	if (n < 0 || n >= (int)sizeof(prefix))
-		goto unavailable;
-	seg[0] = (struct qr_segment){ QR_MODE_BYTE, prefix, (size_t)n };
-	seg[1] = (struct qr_segment){ QR_MODE_ALNUM, b32, strlen(b32) };
-	if (!qr_alnum_ok(b32, strlen(b32)))
-		seg[1].mode = QR_MODE_BYTE;
-	for (issuer = 1; issuer >= 0; issuer--) {
-		if (seed->digits != 6 || seed->period != 30)
-			n = snprintf(suffix, sizeof(suffix),
-			    "%s&algorithm=%s&digits=%u&period=%u",
-			    issuer ? "&issuer=CloisonOS" : "", totp_alg_name(seed->alg),
-			    seed->digits, seed->period);
-		else
-			n = snprintf(suffix, sizeof(suffix), "%s&algorithm=%s",
-			    issuer ? "&issuer=CloisonOS" : "", totp_alg_name(seed->alg));
-		seg[2] = (struct qr_segment){ QR_MODE_BYTE, suffix, (size_t)n };
-		if (qr_encode(seg, 3, QR_ECC_L, &q) == 0 && q.version <= 6)
-			break;
-		explicit_bzero(&q, sizeof(q));
-		q.version = 0;
+	term_size(&cols, &rows);
+	rows--;		/* ligne de l'invite */
+	if (qr_otpauth(&o, qr_render_maxversion(QR_RENDER_ANSIUTF8, QR_QUIET_STD, cols,
+	    rows), &q, NULL) != 0) {
+		printf("QR code indisponible (URI trop longue) : graine en base32 ci-dessous.\n\n");
+		return;
 	}
-	if (q.version == 0 && qr_encode(seg, 3, QR_ECC_L, &q) != 0)
-		goto unavailable;
-	qr_print(stdout, &q, 2);
+	for (i = 0; i < QR_RENDER_COUNT; i++) {
+		k = (first + i) % QR_RENDER_COUNT;
+		fit = qr_render_fit(q.size, (enum qr_render)k, cols, rows);
+		if (fit < 0 && k == QR_RENDER_ANSI && i != 0)
+			continue;
+		avail[navail] = (enum qr_render)k;
+		quiet[navail++] = fit < 0 ? QR_QUIET_MIN : fit;
+	}
+	for (;;) {
+		clear_screen();
+		qr_render(stdout, &q, avail[cur], quiet[cur]);
+		printf("QR code : scanner, puis Entrée (base32 ensuite)%s ",
+		    navail > 1 ? " ; r + Entrée : autre rendu" : "");
+		fflush(stdout);
+		if (fgets(line, sizeof(line), stdin) == NULL) {
+			printf("\n");
+			break;
+		}
+		if ((line[0] != 'r' && line[0] != 'R') || navail < 2)
+			break;
+		cur = (cur + 1) % navail;
+	}
 	explicit_bzero(&q, sizeof(q));
-	explicit_bzero(prefix, sizeof(prefix));
-	printf("Graine TOTP de %s : scanner, puis Entrée (base32 ensuite) ", user);
-	fflush(stdout);
-	if (fgets(line, sizeof(line), stdin) == NULL)
-		printf("\n");
 	explicit_bzero(line, sizeof(line));
-	return;
-unavailable:
-	printf("QR code indisponible (URI trop longue) : graine en base32 ci-dessous.\n\n");
+	clear_screen();
 }
 
 static int
@@ -153,6 +182,7 @@ cmd_enroll(int argc, char *argv[])
 	char b32[TOTP_B32_MAX], host[256], code[32], pend[PATH_MAX], act[PATH_MAX];
 	const char *user;
 	uint64_t matched;
+	enum qr_render render = QR_RENDER_ANSIUTF8;
 	int ch, tries, qr = 0;
 
 	memset(&seed, 0, sizeof(seed));
@@ -160,14 +190,23 @@ cmd_enroll(int argc, char *argv[])
 	seed.digits = 6;
 	seed.period = 30;
 	optind = 2;
-	while ((ch = getopt(argc, argv, "a:d:q")) != -1) {
+	while ((ch = getopt(argc, argv, "a:d:qQ:")) != -1) {
 		switch (ch) {
 		case 'q':
 			qr = 1;
 			break;
+		case 'Q':
+			if (qr_render_parse(optarg, &render) != 0)
+				errx(1, "rendu refusé : %s (ansiutf8, ansi, utf8)", optarg);
+			qr = 1;
+			break;
 		case 'a':
 			if (totp_alg_parse(optarg, &seed.alg) != 0)
-				errx(1, "algorithme refusé : %s (sha256, sha512)", optarg);
+				errx(1, "algorithme refusé : %s (sha256)", optarg);
+			if (!totp_enroll_alg_ok(seed.alg))
+				errx(1, "%s n'est plus proposé à l'enrôlement : SHA-256 seul "
+				    "(les graines SHA-512 déjà enrôlées restent vérifiées)",
+				    totp_alg_name(seed.alg));
 			break;
 		case 'd':
 			seed.digits = (unsigned)strtoul(optarg, NULL, 10);
@@ -191,9 +230,10 @@ cmd_enroll(int argc, char *argv[])
 		errx(1, "encodage");
 	if (gethostname(host, sizeof(host)) != 0)
 		strlcpy(host, "cloisonos", sizeof(host));
+	totp_host_label(host);	/* jamais le FQDN : 31 caractères au plus (cloison-init) */
 
 	if (qr)
-		show_qr(user, host, b32, &seed);
+		show_qr(user, host, b32, &seed, render);
 	printf("Graine TOTP de %s, affichée une seule fois :\n\n", user);
 	printf("  Secret      : %s\n", b32);
 	printf("  Algorithme  : %s, %u chiffres, %u s\n\n", totp_alg_name(seed.alg),

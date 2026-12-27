@@ -34,6 +34,10 @@ struct totp_state {
 const char	*totp_alg_name(enum totp_alg);
 int		 totp_alg_parse(const char *, enum totp_alg *);
 size_t		 totp_alg_keylen(enum totp_alg);
+/* 1 si l'algorithme est proposé à l'enrôlement (SHA-256 seul). */
+int		 totp_enroll_alg_ok(enum totp_alg);
+/* Réduit un nom d'hôte à son nom court (avant le premier point), en place. */
+void		 totp_host_label(char *);
 
 /* Base32 (RFC 4648) ; décodage insensible à la casse, espaces et '=' ignorés. */
 int	 b32_decode(const char *, uint8_t *, size_t, size_t *);

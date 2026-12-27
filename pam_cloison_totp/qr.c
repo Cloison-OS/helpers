@@ -493,18 +493,152 @@ light(const struct qr *q, int x, int y)
 	return (!q->mod[y][x]);
 }
 
-void
-qr_print(FILE *f, const struct qr *q, int quiet)
-{
-	int n = q->size + 2 * quiet, x, y, top, bot;
+static const char *const render_names[QR_RENDER_COUNT] = { "ansiutf8", "ansi", "utf8" };
 
+const char *
+qr_render_name(enum qr_render r)
+{
+	return ((unsigned)r < QR_RENDER_COUNT ? render_names[r] : "?");
+}
+
+int
+qr_render_parse(const char *s, enum qr_render *r)
+{
+	int i;
+
+	for (i = 0; i < QR_RENDER_COUNT; i++)
+		if (strcmp(s, render_names[i]) == 0) {
+			*r = (enum qr_render)i;
+			return (0);
+		}
+	return (-1);
+}
+
+int
+qr_version_size(int ver)
+{
+	return (ver * 4 + 17);
+}
+
+void
+qr_render_size(int size, enum qr_render r, int quiet, int *cols, int *rows)
+{
+	int n = size + 2 * quiet;
+
+	if (r == QR_RENDER_ANSI) {
+		*cols = 2 * n;
+		*rows = n;
+	} else {
+		*cols = n;
+		*rows = (n + 1) / 2;
+	}
+}
+
+int
+qr_render_fit(int size, enum qr_render r, int cols, int rows)
+{
+	int quiet, c, l;
+
+	for (quiet = QR_QUIET_STD; quiet >= QR_QUIET_MIN; quiet--) {
+		qr_render_size(size, r, quiet, &c, &l);
+		if (c <= cols && l <= rows)
+			return (quiet);
+	}
+	return (-1);
+}
+
+int
+qr_render_maxversion(enum qr_render r, int quiet, int cols, int rows)
+{
+	int ver, c, l;
+
+	for (ver = QR_VERSION_MAX; ver >= 1; ver--) {
+		qr_render_size(qr_version_size(ver), r, quiet, &c, &l);
+		if (c <= cols && l <= rows)
+			return (ver);
+	}
+	return (0);
+}
+
+/*
+ * SGR de base (8 couleurs : vt(4), xterm, consoles série) : blanc gras (blanc vif sur
+ * vt et xterm) sur noir pour les demi-blocs. Rendu ansi : fond noir 40, fond clair
+ * 47 puis 107 (blanc vif, aixterm) : vt(4) et xterm rendent 107 en blanc vif (essai sur
+ * la console vidéo de flex0), un terminal qui l'ignore garde 47, gris clair. Chaque
+ * ligne repart d'un état connu et finit par ESC[0m.
+ */
+#define SGR_HALF	"\033[0;1;37;40m"
+#define SGR_LIGHT	"\033[47;107m"
+#define SGR_DARK	"\033[40m"
+#define SGR_RESET	"\033[0m"
+
+void
+qr_render(FILE *f, const struct qr *q, enum qr_render r, int quiet)
+{
+	/* Demi-blocs, indice top << 1 | bot, 1 = clair : clair au premier plan. */
+	static const char *const half[4] = { " ", "\xe2\x96\x84", "\xe2\x96\x80",
+	    "\xe2\x96\x88" };
+	int n = q->size + 2 * quiet, x, y, top, bot, cur;
+
+	if (r == QR_RENDER_ANSI) {
+		for (y = 0; y < n; y++) {
+			cur = -1;
+			for (x = 0; x < n; x++) {
+				top = light(q, x - quiet, y - quiet);
+				if (top != cur)
+					fputs(top ? SGR_LIGHT : SGR_DARK, f);
+				cur = top;
+				fputs("  ", f);
+			}
+			fputs(SGR_RESET "\n", f);
+		}
+		return;
+	}
 	for (y = 0; y < n; y += 2) {
+		if (r == QR_RENDER_ANSIUTF8)
+			fputs(SGR_HALF, f);
 		for (x = 0; x < n; x++) {
 			top = light(q, x - quiet, y - quiet);
-			bot = y + 1 < n && light(q, x - quiet, y + 1 - quiet);
-			fputs(top ? (bot ? "\xe2\x96\x88" : "\xe2\x96\x80") :
-			    (bot ? "\xe2\x96\x84" : " "), f);
+			/* Rangée impaire : la dernière moitié est de la marge, claire. */
+			bot = y + 1 >= n || light(q, x - quiet, y + 1 - quiet);
+			fputs(half[top << 1 | bot], f);
 		}
+		if (r == QR_RENDER_ANSIUTF8)
+			fputs(SGR_RESET, f);
 		fputc('\n', f);
 	}
+}
+
+int
+qr_otpauth(const struct qr_otpauth *o, int maxver, struct qr *q, int *issuer)
+{
+	char head[640], extra[48];
+	struct qr_segment seg[2];
+	int iss, n, rc = -1;
+
+	extra[0] = '\0';
+	if (o->digits != 6 || o->period != 30)
+		snprintf(extra, sizeof(extra), "&digits=%u&period=%u", o->digits,
+		    o->period);
+	for (iss = 1; iss >= 0; iss--) {
+		n = snprintf(head, sizeof(head),
+		    "otpauth://totp/CloisonOS:%s@%s?%salgorithm=%s%s&secret=", o->account,
+		    o->host, iss ? "issuer=CloisonOS&" : "", o->alg, extra);
+		if (n < 0 || n >= (int)sizeof(head))
+			break;
+		seg[0] = (struct qr_segment){ QR_MODE_BYTE, head, (size_t)n };
+		seg[1] = (struct qr_segment){ QR_MODE_ALNUM, o->secret, strlen(o->secret) };
+		if (!qr_alnum_ok(seg[1].data, seg[1].len))
+			seg[1].mode = QR_MODE_BYTE;
+		rc = qr_encode(seg, 2, QR_ECC_L, q);
+		/* Sans issuer : la plus petite version possible, quelle qu'elle soit. */
+		if (rc == 0 && (q->version <= maxver || iss == 0))
+			break;
+		explicit_bzero(q, sizeof(*q));
+		rc = -1;
+	}
+	if (rc == 0 && issuer != NULL)
+		*issuer = iss;
+	explicit_bzero(head, sizeof(head));
+	return (rc);
 }
