@@ -108,6 +108,23 @@ main(void)
 		CHECK(recovery_normalize("123456", nc) != 0, "code TOTP pris pour un code de secours");
 	}
 
+	/* Enrôlement : SHA-256 seul ; SHA-512 reste reconnu (graines déjà enrôlées). */
+	{
+		enum totp_alg a;
+		char h[64];
+
+		CHECK(totp_alg_parse("sha512", &a) == 0 && !totp_enroll_alg_ok(a),
+		    "SHA-512 proposé à l'enrôlement");
+		CHECK(totp_alg_parse("SHA256", &a) == 0 && totp_enroll_alg_ok(a),
+		    "SHA-256 refusé à l'enrôlement");
+		strlcpy(h, "pare-feu-siege.example.org", sizeof(h));
+		totp_host_label(h);
+		CHECK(strcmp(h, "pare-feu-siege") == 0, "nom court : %s", h);
+		strlcpy(h, "cloisonos", sizeof(h));
+		totp_host_label(h);
+		CHECK(strcmp(h, "cloisonos") == 0, "nom court sans domaine : %s", h);
+	}
+
 	printf("%s (%d échec(s))\n", failures ? "ÉCHEC" : "OK", failures);
 	return (failures != 0);
 }

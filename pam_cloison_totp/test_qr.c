@@ -308,7 +308,8 @@ decode_check(const struct qr *q, const struct qr_segment *seg, size_t nseg)
 /*
  * Relecture d'un rendu texte, comme le ferait un terminal : séquences SGR (ESC [ … m)
  * et caractères vers une grille de cellules (couleur de la moitié haute, de la moitié
- * basse), puis vers la matrice des modules. Couleurs 0 (noir) à 7 (blanc) ; FG_TERM et
+ * basse), puis vers la matrice des modules. Couleurs 0 (noir) à 7 (blanc), 8 à 15 les
+ * mêmes en vif (90 à 97, 100 à 107) ; FG_TERM et
  * BG_TERM : premier plan et fond laissés au terminal. Rendus en couleur : une couleur
  * laissée au terminal est une erreur, et chaque ligne finit sans attribut (ESC[0m).
  * Rendu utf8 : terminal à fond sombre, premier plan clair.
@@ -345,6 +346,10 @@ sgr(const char *buf, size_t blen, size_t *i, int *fg, int *bg)
 			*fg = FG_TERM;
 		else if (v >= 40 && v <= 47)
 			*bg = (int)v - 40;
+		else if (v >= 90 && v <= 97)
+			*fg = (int)v - 90 + 8;	/* couleurs vives : 8 à 15 */
+		else if (v >= 100 && v <= 107)
+			*bg = (int)v - 100 + 8;
 		else if (v == 49)
 			*bg = BG_TERM;
 		else if (v != 1)	/* gras : blanc vif, même couleur */
@@ -421,7 +426,7 @@ shade(int color, enum qr_render r)
 {
 	if (r == QR_RENDER_UTF8 && color < 0)
 		return (color == FG_TERM);
-	if (color == 7)
+	if (color == 7 || color == 15)	/* blanc, blanc vif */
 		return (1);
 	if (color == 0)
 		return (0);
@@ -617,7 +622,7 @@ main(void)
 	struct qr q;
 	enum qr_render r, r2;
 	size_t i, blen = 0;
-	int ver, rc, cols, rows, maxcols, issuer;
+	int ver, rc, cols, rows, maxcols, issuer, quiet;
 
 	gf_init();
 	qr_rs_remainder(hw, 16, 10, rem);
@@ -761,8 +766,10 @@ main(void)
 	    seg, 2);
 	alter_check("ansi, fond d'un module", &q, QR_RENDER_ANSI, 20, "\033[40m",
 	    "\033[47m", seg, 2);
-	alter_check("ansi, module clair", &q, QR_RENDER_ANSI, 25, "  \033[47m  \033[40m",
-	    "  \033[40m  \033[40m", seg, 2);
+	alter_check("ansi, module clair", &q, QR_RENDER_ANSI, 25,
+	    "  \033[47;107m  \033[40m", "  \033[107;40m  \033[40m", seg, 2);
+	alter_check("ansi, fond jaune vif", &q, QR_RENDER_ANSI, 12, "\033[47;107m",
+	    "\033[47;103m", seg, 2);
 	alter_check("ansi, caractère", &q, QR_RENDER_ANSI, 30, "  ", " .", seg, 2);
 	alter_check("utf8, glyphe", &q, QR_RENDER_UTF8, 10, " \xe2\x96\x88",
 	    " \xe2\x96\x84", seg, 2);
@@ -776,20 +783,54 @@ main(void)
 	rc = decode_check(&q, seg, 2);
 	CHECK(rc == 0, "URI complète : relecture (étape %d)", rc);
 
-	/* Graine SHA-512, paramètres non par défaut : version 8, plus haute que 80 × 24. */
-	for (i = 0; i < 103; i++)
-		big[i] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[(i * 11) % 32];
-	big[103] = '\0';
-	o = (struct qr_otpauth){ "cloisonos", "cloisonos", "SHA512", 8, 60, big };
-	CHECK(qr_otpauth(&o, 5, &q, &issuer) == 0 && issuer == 0 && q.version == 8,
-	    "URI SHA-512 : version %d, issuer %d", q.version, issuer);
+	/*
+	 * Pire cas du parcours : compte cloisonos, nom d'hôte de 31 caractères (la limite,
+	 * nom court sans domaine). Version 6 sans issuer : sur 80 × 23, marge réduite à 2,
+	 * 45 × 23, aucune ligne de plus de 80 colonnes, relu puis décodé.
+	 */
+	o = (struct qr_otpauth){ "cloisonos", "pare-feu-siege-region-nord-0001", "SHA256",
+	    6, 30, b32 };
+	CHECK(strlen(o.host) == 31, "nom d'hôte du pire cas : %zu", strlen(o.host));
+	ver = qr_render_maxversion(QR_RENDER_ANSIUTF8, QR_QUIET_STD, 80, 23);
+	CHECK(qr_otpauth(&o, ver, &q, &issuer) == 0 && q.version == 6 && issuer == 0,
+	    "pire cas : version %d, issuer %d", q.version, issuer);
 	seg[0] = (struct qr_segment){ QR_MODE_BYTE, "otpauth://totp/CloisonOS:"
-	    "cloisonos@cloisonos?algorithm=SHA512&digits=8&period=60&secret=", 88 };
-	seg[1] = (struct qr_segment){ QR_MODE_ALNUM, big, 103 };
+	    "cloisonos@pare-feu-siege-region-nord-0001?algorithm=SHA256&secret=", 91 };
+	seg[1] = (struct qr_segment){ QR_MODE_ALNUM, b32, 52 };
 	rc = decode_check(&q, seg, 2);
-	CHECK(rc == 0, "URI SHA-512 : relecture (étape %d), version %d", rc, q.version);
-	CHECK(qr_render_fit(q.size, QR_RENDER_ANSIUTF8, 80, 23) < 0,
-	    "URI SHA-512 annoncée sur 80 × 23 (version %d)", q.version);
+	CHECK(rc == 0, "pire cas : relecture (étape %d)", rc);
+	quiet = qr_render_fit(q.size, QR_RENDER_ANSIUTF8, 80, 23);
+	CHECK(quiet == QR_QUIET_MIN, "pire cas : marge %d sur 80 × 23", quiet);
+	qr_render_size(q.size, QR_RENDER_ANSIUTF8, QR_QUIET_MIN, &cols, &rows);
+	CHECK(cols == 45 && rows == 23, "pire cas : %d × %d", cols, rows);
+	for (r = 0; r < QR_RENDER_COUNT; r++) {
+		if (r == QR_RENDER_ANSI)
+			continue;	/* non proposé sur 80 × 24 */
+		buf = render_buf(&q, r, QR_QUIET_MIN, &blen);
+		CHECK(buf != NULL, "open_memstream");
+		if (buf == NULL)
+			return (1);
+		rc = reread(buf, blen, &q, r, QR_QUIET_MIN, seg, 2, &maxcols);
+		CHECK(rc == 0 && maxcols <= 80, "pire cas, %s : étape %d, %d colonnes",
+		    qr_render_name(r), rc, maxcols);
+		free(buf);
+	}
+	/* Nom d'hôte de 9 caractères au plus avec cloisonos : version 5, marge 4. */
+	o = (struct qr_otpauth){ "cloisonos", "fw-paris1", "SHA256", 6, 30, b32 };
+	CHECK(qr_otpauth(&o, 5, &q, &issuer) == 0 && q.version == 5 &&
+	    qr_render_fit(q.size, QR_RENDER_ANSIUTF8, 80, 23) == QR_QUIET_STD,
+	    "nom de 9 caractères : version %d", q.version);
+
+	/* Paramètres non par défaut (8 chiffres, 60 s) : version 6, marge 2 sur 80 × 23. */
+	o = (struct qr_otpauth){ "cloisonos", "cloisonos", "SHA256", 8, 60, b32 };
+	CHECK(qr_otpauth(&o, 5, &q, &issuer) == 0 && issuer == 0 && q.version == 6,
+	    "paramètres non par défaut : version %d, issuer %d", q.version, issuer);
+	seg[0] = (struct qr_segment){ QR_MODE_BYTE, "otpauth://totp/CloisonOS:"
+	    "cloisonos@cloisonos?algorithm=SHA256&digits=8&period=60&secret=", 88 };
+	rc = decode_check(&q, seg, 2);
+	CHECK(rc == 0, "paramètres non par défaut : relecture (étape %d)", rc);
+	CHECK(qr_render_fit(q.size, QR_RENDER_ANSIUTF8, 80, 23) == QR_QUIET_MIN,
+	    "paramètres non par défaut : marge sur 80 × 23");
 
 	/* Secret hors de l'alphabet alphanumérique : segment octets. */
 	o = (struct qr_otpauth){ "a", "b", "SHA256", 6, 30, "abc" };

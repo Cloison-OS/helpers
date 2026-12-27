@@ -42,6 +42,20 @@ totp_alg_parse(const char *s, enum totp_alg *alg)
 	return (0);
 }
 
+int
+totp_enroll_alg_ok(enum totp_alg alg)
+{
+	/* Enrôlement : HMAC-SHA-256 seul ; les graines SHA-512 déjà enrôlées restent vérifiées. */
+	return (alg == TOTP_SHA256);
+}
+
+void
+totp_host_label(char *host)
+{
+	/* Nom court : le domaine est géré à part et allongerait l'URI du QR code. */
+	host[strcspn(host, ".")] = '\0';
+}
+
 size_t
 totp_alg_keylen(enum totp_alg alg)
 {

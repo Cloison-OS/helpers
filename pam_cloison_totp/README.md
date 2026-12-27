@@ -5,7 +5,9 @@ sshd sur le banc (ADR-0027). Écrit pour respecter la politique
 cryptographique CloisonOS (ADR-0009) : les modules existants (`pam_oath`,
 `pam_google_authenticator`) ne gèrent que HMAC-SHA-1.
 
-- TOTP RFC 6238, **HMAC-SHA-256** (défaut) ou **HMAC-SHA-512** ; SHA-1 non compilé.
+- TOTP RFC 6238, **HMAC-SHA-256** ; SHA-1 non compilé. L'enrôlement ne propose que SHA-256
+  (`-a sha512` refusé, message explicite) ; les graines **HMAC-SHA-512** déjà enrôlées restent
+  vérifiées par le module PAM.
 - Graine générée par l'appliance (`arc4random`), 32 ou 64 octets, affichée une seule fois,
   activée après un premier code valide.
 - Anti-rejeu (dernier compteur accepté), fenêtre de ±1 période, verrouillage après
@@ -30,15 +32,15 @@ cryptographique CloisonOS (ADR-0009) : les modules existants (`pam_oath`,
   | Rendu | Texte | URI du parcours (v5, marge 4) |
   |---|---|---|
   | `ansiutf8` (défaut) | demi-blocs Unicode `▀ ▄ █`, deux modules par caractère en hauteur, **blanc sur noir imposé** (SGR de base : `ESC[0;1;37;40m`, `ESC[0m` en fin de ligne) : lisible quel que soit le thème du terminal | 45 colonnes × 23 lignes |
-  | `ansi` | deux espaces sur fond blanc ou noir (`ESC[47m`, `ESC[40m`) par module, une ligne par module : **aucun caractère hors ASCII** (consoles sans glyphes UTF-8) | 90 × 45 : proposé seulement si le terminal est assez grand |
+  | `ansi` | deux espaces sur fond blanc ou noir (`ESC[47;107m` : 107, blanc vif, rendu tel quel par `vt` et xterm, repli sur 47, gris clair, là où 107 est ignoré ; `ESC[40m`) par module, une ligne par module : **aucun caractère hors ASCII** (consoles sans glyphes UTF-8) | 90 × 45 : proposé seulement si le terminal est assez grand |
   | `utf8` | demi-blocs sans couleur, modules clairs au premier plan : terminal à fond sombre | 45 × 23 |
 
   `r` puis Entrée passe au rendu suivant (écran effacé) ; `-Q ansiutf8|ansi|utf8` choisit le
   premier rendu montré. La taille du terminal est lue par `TIOCGWINSZ` ; inconnue (port série),
   elle vaut 80 × 24. Marge claire de 4 modules (la norme), réduite jusqu'à 2 si le code ne tient
   pas autrement ; `ansi` n'est proposé que s'il tient (90 × 46 au moins pour le parcours, par
-  exemple `vt` en 1024 × 768). `ansiutf8` et `utf8` restent proposés s'ils dépassent (graine
-  SHA-512 : version 7) ; la graine base32 suit toujours.
+  exemple `vt` en 1024 × 768). `ansiutf8` et `utf8` restent proposés s'ils dépassent ; la graine
+  base32 suit toujours.
 
   URI : `otpauth://totp/CloisonOS:<compte>@<hôte>?issuer=CloisonOS&algorithm=SHA256&secret=…`,
   le secret **en dernier**, en segment alphanumérique, tout ce qui précède en un seul segment
@@ -47,7 +49,10 @@ cryptographique CloisonOS (ADR-0009) : les modules existants (`pam_oath`,
   perte (le libellé `CloisonOS:` porte l'émetteur, Aegis et FreeOTP l'en tirent). Compte et nom
   d'hôte `cloisonos` : 69 octets puis 52 caractères base32, 863 bits pour 864 en version 5-L ;
   version 5 tant que compte et nom d'hôte font 18 caractères au plus ensemble ; au-delà,
-  version 6, marge réduite à 2 pour tenir (45 × 23 toujours). Sur un terminal plus grand (`vt`
+  version 6, marge réduite à 2 pour tenir (45 × 23 toujours). Le libellé porte le **nom court**
+  de l'hôte (avant le premier point, jamais le FQDN), de 31 caractères au plus (limite validée
+  par cloison-init) : pire cas `cloisonos@` + 31 caractères, 91 octets puis le secret, version
+  6-L, 45 × 23 avec la marge de 2 sur 80 × 24 (testé). Sur un terminal plus grand (`vt`
   en 1280 × 800 : 160 × 50), `issuer` est gardé (version 6, 49 × 25). Générateur propre
   (`qr.c`, versions 1 à 10), sans bibliothèque ; ses tampons sont effacés.
 - **Journal** (`LOG_AUTH`, `event=… clé=valeur`) : `totp.enrolled`, `totp.enroll.code_rejected`
@@ -92,4 +97,6 @@ deux `required` (un refus ne dit pas lequel a échoué) ; `pam_self` retiré.
   application (Aegis, FreeOTP) reste à confirmer, et noVNC à essayer. `ansiutf8` et `utf8` demandent un terminal UTF-8 ; sans glyphes, `ansi` (si le
   terminal est assez grand), sinon la graine base32. Couleurs : blanc gras (blanc vif sur `vt`
   et xterm) ; sur un terminal à 8 couleurs sans gras vif, gris clair sur noir, contraste
-  suffisant pour les lecteurs usuels.
+  suffisant pour les lecteurs usuels. Rendu `ansi` : fond 107 (blanc vif) essayé sur la console
+  vidéo de flex0 (`vt`, rendu 255/255/255 contre 191/191/191 pour 47) ; 47 le précède dans la
+  même séquence, repli des terminaux qui ignorent 107.

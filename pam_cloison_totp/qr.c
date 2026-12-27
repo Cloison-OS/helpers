@@ -561,12 +561,14 @@ qr_render_maxversion(enum qr_render r, int quiet, int cols, int rows)
 }
 
 /*
- * SGR de base seulement (8 couleurs : vt(4), xterm, consoles série) : blanc gras
- * (blanc vif sur vt et xterm) sur noir pour les demi-blocs, fonds blanc et noir pour
- * le rendu ansi. Chaque ligne repart d'un état connu et finit par ESC[0m.
+ * SGR de base (8 couleurs : vt(4), xterm, consoles série) : blanc gras (blanc vif sur
+ * vt et xterm) sur noir pour les demi-blocs. Rendu ansi : fond noir 40, fond clair
+ * 47 puis 107 (blanc vif, aixterm) : vt(4) et xterm rendent 107 en blanc vif (essai sur
+ * la console vidéo de flex0), un terminal qui l'ignore garde 47, gris clair. Chaque
+ * ligne repart d'un état connu et finit par ESC[0m.
  */
 #define SGR_HALF	"\033[0;1;37;40m"
-#define SGR_LIGHT	"\033[47m"
+#define SGR_LIGHT	"\033[47;107m"
 #define SGR_DARK	"\033[40m"
 #define SGR_RESET	"\033[0m"
 

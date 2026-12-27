@@ -4,7 +4,7 @@
  * cloison-totp : enrôlement TOTP d'un compte local et codes de secours
  * (ADR-0018, ADR-0026, ADR-0029).
  *
- *   cloison-totp enroll [-q | -Q rendu] [-a sha256|sha512] [-d 6|8] <utilisateur>
+ *   cloison-totp enroll [-q | -Q rendu] [-a sha256] [-d 6|8] <utilisateur>
  *   cloison-totp recovery <utilisateur>   nouveau jeu de codes de secours
  *   cloison-totp status <utilisateur>
  *   cloison-totp unlock <utilisateur>
@@ -48,7 +48,7 @@ static void
 usage(void)
 {
 	fprintf(stderr,
-	    "usage: cloison-totp enroll [-q | -Q ansiutf8|ansi|utf8] [-a sha256|sha512]\n"
+	    "usage: cloison-totp enroll [-q | -Q ansiutf8|ansi|utf8] [-a sha256]\n"
 	    "                          [-d 6|8] utilisateur\n"
 	    "       cloison-totp recovery|status|unlock|remove utilisateur\n");
 	exit(2);
@@ -124,7 +124,7 @@ clear_screen(void)
  * (4 modules), tienne dans le terminal : 45 colonnes × 23 lignes sur 80 × 24 pour un
  * compte et un nom d'hôte courants (version 5). Les rendus proposés sont ceux qui
  * tiennent, la marge réduite au besoin jusqu'à 2 modules ; ansiutf8 et utf8 restent
- * proposés même trop grands (graine SHA-512, nom d'hôte long), ansi seulement s'il
+ * proposés même trop grands (paramètres non par défaut), ansi seulement s'il
  * tient ou s'il est demandé (-Q ansi). « r » puis Entrée passe au rendu suivant ;
  * Entrée seule efface l'écran et passe à la graine en base32. Tampons effacés.
  */
@@ -202,7 +202,11 @@ cmd_enroll(int argc, char *argv[])
 			break;
 		case 'a':
 			if (totp_alg_parse(optarg, &seed.alg) != 0)
-				errx(1, "algorithme refusé : %s (sha256, sha512)", optarg);
+				errx(1, "algorithme refusé : %s (sha256)", optarg);
+			if (!totp_enroll_alg_ok(seed.alg))
+				errx(1, "%s n'est plus proposé à l'enrôlement : SHA-256 seul "
+				    "(les graines SHA-512 déjà enrôlées restent vérifiées)",
+				    totp_alg_name(seed.alg));
 			break;
 		case 'd':
 			seed.digits = (unsigned)strtoul(optarg, NULL, 10);
@@ -226,6 +230,7 @@ cmd_enroll(int argc, char *argv[])
 		errx(1, "encodage");
 	if (gethostname(host, sizeof(host)) != 0)
 		strlcpy(host, "cloisonos", sizeof(host));
+	totp_host_label(host);	/* jamais le FQDN : 31 caractères au plus (cloison-init) */
 
 	if (qr)
 		show_qr(user, host, b32, &seed, render);
