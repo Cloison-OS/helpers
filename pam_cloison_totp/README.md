@@ -22,13 +22,34 @@ cryptographique CloisonOS (ADR-0009) : les modules existants (`pam_oath`,
 - Fichiers : `/var/db/cloison/totp/<utilisateur>`, `.state` et `.recovery`, root, 0600,
   répertoire 0700.
 - **QR code texte** (`cloison-totp enroll -q`, premier démarrage de la console, cloisonos#17) :
-  l'URI `otpauth://` est d'abord affichée en QR code, en demi-blocs Unicode (deux modules par
-  caractère), seule à l'écran : 23 lignes pour un nom d'hôte courant, une console 80 × 24 le
-  montre entier ; Entrée affiche ensuite la graine en base32 et demande le premier code. Les
-  paramètres par défaut (6 chiffres, 30 s) sont omis, le secret passe en segment
-  alphanumérique, et `issuer` est retiré si le nom d'hôte est long (le libellé `CloisonOS:`
-  porte l'émetteur). Modules clairs au premier plan : lisible sur un terminal à fond sombre.
-  Générateur propre (`qr.c`, versions 1 à 10), sans bibliothèque ; ses tampons sont effacés.
+  l'URI `otpauth://` est d'abord affichée en QR code, seule à l'écran, l'invite sur la dernière
+  ligne ; Entrée efface l'écran, affiche la graine en base32 et demande le premier code.
+  Trois rendus, équivalents des modes `ANSIUTF8`, `ANSI` et `UTF8` de `qrencode` (réécrits,
+  sans dépendance) :
+
+  | Rendu | Texte | URI du parcours (v5, marge 4) |
+  |---|---|---|
+  | `ansiutf8` (défaut) | demi-blocs Unicode `▀ ▄ █`, deux modules par caractère en hauteur, **blanc sur noir imposé** (SGR de base : `ESC[0;1;37;40m`, `ESC[0m` en fin de ligne) : lisible quel que soit le thème du terminal | 45 colonnes × 23 lignes |
+  | `ansi` | deux espaces sur fond blanc ou noir (`ESC[47m`, `ESC[40m`) par module, une ligne par module : **aucun caractère hors ASCII** (consoles sans glyphes UTF-8) | 90 × 45 : proposé seulement si le terminal est assez grand |
+  | `utf8` | demi-blocs sans couleur, modules clairs au premier plan : terminal à fond sombre | 45 × 23 |
+
+  `r` puis Entrée passe au rendu suivant (écran effacé) ; `-Q ansiutf8|ansi|utf8` choisit le
+  premier rendu montré. La taille du terminal est lue par `TIOCGWINSZ` ; inconnue (port série),
+  elle vaut 80 × 24. Marge claire de 4 modules (la norme), réduite jusqu'à 2 si le code ne tient
+  pas autrement ; `ansi` n'est proposé que s'il tient (90 × 46 au moins pour le parcours, par
+  exemple `vt` en 1024 × 768). `ansiutf8` et `utf8` restent proposés s'ils dépassent (graine
+  SHA-512 : version 7) ; la graine base32 suit toujours.
+
+  URI : `otpauth://totp/CloisonOS:<compte>@<hôte>?issuer=CloisonOS&algorithm=SHA256&secret=…`,
+  le secret **en dernier**, en segment alphanumérique, tout ce qui précède en un seul segment
+  octets ; 6 chiffres et 30 s, par défaut, sont omis. La version est choisie pour que le rendu
+  `ansiutf8`, marge de 4 comprise, tienne dans le terminal : sinon `issuer` est retiré, sans
+  perte (le libellé `CloisonOS:` porte l'émetteur, Aegis et FreeOTP l'en tirent). Compte et nom
+  d'hôte `cloisonos` : 69 octets puis 52 caractères base32, 863 bits pour 864 en version 5-L ;
+  version 5 tant que compte et nom d'hôte font 18 caractères au plus ensemble ; au-delà,
+  version 6, marge réduite à 2 pour tenir (45 × 23 toujours). Sur un terminal plus grand (`vt`
+  en 1280 × 800 : 160 × 50), `issuer` est gardé (version 6, 49 × 25). Générateur propre
+  (`qr.c`, versions 1 à 10), sans bibliothèque ; ses tampons sont effacés.
 - **Journal** (`LOG_AUTH`, `event=… clé=valeur`) : `totp.enrolled`, `totp.enroll.code_rejected`
   (à chaque code refusé), `totp.enroll.abandoned`, `totp.recovery.renewed`, `totp.unlocked`,
   `totp.removed`. Jamais de graine ni de code.
@@ -37,10 +58,10 @@ cryptographique CloisonOS (ADR-0009) : les modules existants (`pam_oath`,
 |---|---|
 | `totp.c`, `totp.h` | HOTP/TOTP, base32, codes de secours (Argon2id), fichiers |
 | `pam_cloison_totp.c` | module PAM (`auth`) |
-| `cloison-totp.c` | `enroll` (`-q` : QR code), `recovery`, `status`, `unlock`, `remove` |
-| `qr.c`, `qr.h` | QR code minimal (ISO/IEC 18004) : versions 1 à 10, segments octets et alphanumériques, Reed-Solomon, masque de moindre pénalité |
+| `cloison-totp.c` | `enroll` (`-q`, `-Q rendu` : QR code), `recovery`, `status`, `unlock`, `remove` |
+| `qr.c`, `qr.h` | QR code minimal (ISO/IEC 18004) : versions 1 à 10, segments octets et alphanumériques, Reed-Solomon, masque de moindre pénalité ; rendus `ansiutf8`, `ansi`, `utf8` et leurs dimensions ; URI `otpauth://` |
 | `test_totp.c` | vecteurs RFC 6238 (annexe B), base32 RFC 4648, fenêtre, rejeu, Argon2id, codes de secours |
-| `test_qr.c` | vecteur Reed-Solomon de référence, format et version, capacités, puis relecture de chaque code par un décodeur indépendant (carte fonctionnelle des tableaux de la norme, démasquage, zigzag, syndromes, segments, remplissage) |
+| `test_qr.c` | vecteur Reed-Solomon de référence, format et version, capacités, puis relecture de chaque code par un décodeur indépendant (carte fonctionnelle des tableaux de la norme, démasquage, zigzag, syndromes, segments, remplissage) ; chaque rendu relu comme par un terminal (séquences SGR, glyphes, couleurs imposées, remise à zéro en fin de ligne, marge claire) puis décodé, sur plusieurs versions et marges ; altérations détectées ; dimensions produites = annoncées ; URI du parcours en 45 × 23 sur 80 × 24 |
 
 ## Compilation
 
@@ -65,6 +86,10 @@ deux `required` (un refus ne dit pas lequel a échoué) ; `pam_self` retiré.
 - Dépend de l'heure système : NTP requis (module NTP, B6) ; les codes de secours n'en
   dépendent pas.
 - Verrouillage partagé entre TOTP et codes de secours (5 échecs, 300 s).
-- QR code : relu par le décodeur des tests, pas encore par une bibliothèque tierce ; la lecture
-  par une application (Aegis, FreeOTP) reste à confirmer sur la console vidéo (`vt`) et
-  noVNC. Il suppose un terminal UTF-8 à fond sombre ; sinon, la graine base32 suit.
+- QR code : relu par le décodeur des tests, et sur flex0 depuis des captures de la console
+  vidéo (`vt`, rendus `ansiutf8`, `ansi`, `utf8`) et de la sortie série rendue par un terminal,
+  par un lecteur écrit à part ; pas encore par une bibliothèque tierce. La lecture par une
+  application (Aegis, FreeOTP) reste à confirmer, et noVNC à essayer. `ansiutf8` et `utf8` demandent un terminal UTF-8 ; sans glyphes, `ansi` (si le
+  terminal est assez grand), sinon la graine base32. Couleurs : blanc gras (blanc vif sur `vt`
+  et xterm) ; sur un terminal à 8 couleurs sans gras vif, gris clair sur noir, contraste
+  suffisant pour les lecteurs usuels.
