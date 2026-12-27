@@ -88,8 +88,9 @@ ses espaces, ne décide jamais) ; `pam_unix` en `use_first_pass`.
 - Graines **en clair** sur disque (root, 0600) : écart à « aucun secret au repos en clair »
   (security-model). Cible : vérification déléguée à `cloison-secretd`, la graine ne quitte
   jamais le coffre.
-- Applications : Google et Microsoft Authenticator ignorent SHA-256 ; utiliser Aegis,
-  FreeOTP, 2FAS, Bitwarden, 1Password ou KeePassXC.
+- Applications : Google et Microsoft Authenticator ignorent `algorithm=SHA256` et calculent en
+  SHA-1 : leurs codes sont refusés. Compatibles (liste non exhaustive, état 01/2027) : Aegis,
+  Stratum, Bitwarden, Proton, Yubico Authenticator, FreeOTP.
 - Dépend de l'heure système : NTP requis (module NTP, B6) ; les codes de secours n'en
   dépendent pas.
 - Verrouillage partagé entre TOTP et codes de secours (5 échecs, 300 s).

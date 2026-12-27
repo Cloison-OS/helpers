@@ -241,8 +241,11 @@ cmd_enroll(int argc, char *argv[])
 	printf("  otpauth://totp/CloisonOS:%s@%s?secret=%s&issuer=CloisonOS"
 	    "&algorithm=%s&digits=%u&period=%u\n\n", user, host, b32,
 	    totp_alg_name(seed.alg), seed.digits, seed.period);
-	printf("Applications compatibles SHA-256/512 : Aegis, FreeOTP, 2FAS,\n"
-	    "Bitwarden, 1Password, KeePassXC (pas Google ni Microsoft Authenticator).\n\n");
+	/* Liste non exhaustive, état 01/2027 (porteur) : Microsoft et Google
+	 * Authenticator ignorent algorithm=SHA256 et calculent en SHA-1. */
+	printf("Applications compatibles SHA-256, liste non exhaustive (01/2027) : Aegis,\n"
+	    "Stratum, Bitwarden, Proton, Yubico Authenticator, FreeOTP. Microsoft et\n"
+	    "Google Authenticator ne conviennent pas (SHA-1 seulement).\n\n");
 	explicit_bzero(b32, sizeof(b32));
 
 	memset(&st, 0, sizeof(st));
