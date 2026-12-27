@@ -21,13 +21,26 @@ cryptographique CloisonOS (ADR-0009) : les modules existants (`pam_oath`,
   le pavé numérique, affiche la saisie (repérer une disposition de clavier erronée).
 - Fichiers : `/var/db/cloison/totp/<utilisateur>`, `.state` et `.recovery`, root, 0600,
   répertoire 0700.
+- **QR code texte** (`cloison-totp enroll -q`, premier démarrage de la console, cloisonos#17) :
+  l'URI `otpauth://` est d'abord affichée en QR code, en demi-blocs Unicode (deux modules par
+  caractère), seule à l'écran : 23 lignes pour un nom d'hôte courant, une console 80 × 24 le
+  montre entier ; Entrée affiche ensuite la graine en base32 et demande le premier code. Les
+  paramètres par défaut (6 chiffres, 30 s) sont omis, le secret passe en segment
+  alphanumérique, et `issuer` est retiré si le nom d'hôte est long (le libellé `CloisonOS:`
+  porte l'émetteur). Modules clairs au premier plan : lisible sur un terminal à fond sombre.
+  Générateur propre (`qr.c`, versions 1 à 10), sans bibliothèque ; ses tampons sont effacés.
+- **Journal** (`LOG_AUTH`, `event=… clé=valeur`) : `totp.enrolled`, `totp.enroll.code_rejected`
+  (à chaque code refusé), `totp.enroll.abandoned`, `totp.recovery.renewed`, `totp.unlocked`,
+  `totp.removed`. Jamais de graine ni de code.
 
 | Fichier | Rôle |
 |---|---|
 | `totp.c`, `totp.h` | HOTP/TOTP, base32, codes de secours (Argon2id), fichiers |
 | `pam_cloison_totp.c` | module PAM (`auth`) |
-| `cloison-totp.c` | `enroll`, `recovery`, `status`, `unlock`, `remove` |
+| `cloison-totp.c` | `enroll` (`-q` : QR code), `recovery`, `status`, `unlock`, `remove` |
+| `qr.c`, `qr.h` | QR code minimal (ISO/IEC 18004) : versions 1 à 10, segments octets et alphanumériques, Reed-Solomon, masque de moindre pénalité |
 | `test_totp.c` | vecteurs RFC 6238 (annexe B), base32 RFC 4648, fenêtre, rejeu, Argon2id, codes de secours |
+| `test_qr.c` | vecteur Reed-Solomon de référence, format et version, capacités, puis relecture de chaque code par un décodeur indépendant (carte fonctionnelle des tableaux de la norme, démasquage, zigzag, syndromes, segments, remplissage) |
 
 ## Compilation
 
@@ -52,4 +65,6 @@ deux `required` (un refus ne dit pas lequel a échoué) ; `pam_self` retiré.
 - Dépend de l'heure système : NTP requis (module NTP, B6) ; les codes de secours n'en
   dépendent pas.
 - Verrouillage partagé entre TOTP et codes de secours (5 échecs, 300 s).
-- Pas encore de QR code à l'écran (URI `otpauth://` affichée).
+- QR code : relu par le décodeur des tests, pas encore par une bibliothèque tierce ; la lecture
+  par une application (Aegis, FreeOTP) reste à confirmer sur la console vidéo (`vt`) et
+  noVNC. Il suppose un terminal UTF-8 à fond sombre ; sinon, la graine base32 suit.
