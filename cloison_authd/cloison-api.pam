@@ -2,6 +2,10 @@
 # /etc/pam.d/cloison-api : pile de cloison-authd (connexion à l'API).
 # Phrase de passe puis second facteur (TOTP ou code de secours), tous deux requis :
 # un refus ne dit pas lequel a échoué. Pas d'option console (pas d'affichage).
-auth		required	pam_unix.so		no_warn
+# pam_cloison_passphrase lit la phrase (première invite) et retire les espaces d'une
+# phrase B29 saisie sous sa forme groupée ; il ne décide jamais (PAM_IGNORE).
+# pam_unix vérifie cette saisie sans la redemander (use_first_pass).
+auth		optional	pam_cloison_passphrase.so
+auth		required	pam_unix.so		no_warn use_first_pass
 auth		required	pam_cloison_totp.so
 account		required	pam_unix.so

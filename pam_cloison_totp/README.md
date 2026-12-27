@@ -79,7 +79,9 @@ Sur un builder FreeBSD de même version (l'appliance n'a pas de compilateur) :
 `dir=`, `window=` (0 à 2), `max_failures=`, `lockout=` (secondes), `console`.
 
 Pile `login` posée par le rôle `totp` : `pam_unix` puis `pam_cloison_totp console`, tous
-deux `required` (un refus ne dit pas lequel a échoué) ; `pam_self` retiré.
+deux `required` (un refus ne dit pas lequel a échoué) ; `pam_self` retiré. En tête,
+[`pam_cloison_passphrase`](../pam_cloison_passphrase/README.md) (phrase B29 avec ou sans
+ses espaces, ne décide jamais) ; `pam_unix` en `use_first_pass`.
 
 ## Limites connues
 

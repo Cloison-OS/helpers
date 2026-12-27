@@ -3,13 +3,15 @@
 # Test fonctionnel de cloison-authd, en root sur un FreeBSD de test (CI, builder),
 # jamais sur l'appliance (aucun interpréteur, ADR-0012) :
 #   doas python3 -I cloison_authd/test_functional.py <racine du dépôt>
-# Après « make » (ci/check.sh). Comptes, phrases de passe, graines TOTP et codes de
-# secours de test sont générés ici, gardés en mémoire, jamais affichés ; tout est
-# supprimé à la fin.
+# Après « make » (ci/check.sh). Pile de cloison_authd/cloison-api.pam, puis phrase
+# B29 seule, avec ou sans ses espaces (pam_cloison_passphrase), et sans le module.
+# Comptes, phrases de passe, graines TOTP et codes de secours de test sont générés
+# ici, gardés en mémoire, jamais affichés ; tout est supprimé à la fin.
 import base64, hashlib, hmac, os, pwd, re, secrets, socket, struct, subprocess, sys, time
 
 H = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.getcwd()
 TOTP = H + '/pam_cloison_totp/cloison-totp'
+B29 = 'bcdefghjknprstuvx'
 DIR = '/tmp/authd-test'
 SOCK = DIR + '/authd.sock'
 PAM = '/etc/pam.d/cloison-api-test'
@@ -77,6 +79,14 @@ def ask(user, pw, code, origin='192.0.2.10', as_uid=None, raw=None):
     os.waitpid(pid, 0)
     return data.decode().strip()
 
+def b29():
+    """Phrase B29 de test : les 30 lettres et la forme groupée affichée."""
+    flat = ''.join(secrets.choice(B29) for _ in range(30))
+    return flat, ' '.join(flat[i:i + 5] for i in range(0, 30, 5))
+
+def stack(*auth):
+    open(PAM, 'w').write(''.join('auth %s\n' % a for a in auth) + 'account required pam_unix.so\n')
+
 def check(name, got, want):
     ok = got == want
     results.append(ok)
@@ -88,6 +98,8 @@ def failures(user):
 d = None
 made_db = False
 pw = {u: secrets.token_urlsafe(18) for u in USERS}
+# ztalice : phrase B29 (6 groupes de 5 lettres), comme les comptes de l'appliance.
+pw['ztalice'], alice_grouped = b29()
 try:
     os.makedirs(DIR, mode=0o755, exist_ok=True)
     made_db = not os.path.isdir('/var/db/cloison/totp')
@@ -99,11 +111,13 @@ try:
         sh('pw', 'useradd', u, '-m', '-s', '/usr/sbin/nologin' if u == 'ztauthapi' else '/bin/sh',
            *(['-G', 'cloison-admin'] if u == 'ztalice' else []))
         subprocess.run(['pw', 'usermod', u, '-h', '0'], input=pw[u] + '\n', text=True, check=True)
-    sh('install', '-o', 'root', '-g', 'wheel', '-m', '0444',
-       H + '/pam_cloison_totp/pam_cloison_totp.so', DIR + '/pam_cloison_totp.so')
-    open(PAM, 'w').write('auth required pam_unix.so no_warn\n'
-                         'auth required %s/pam_cloison_totp.so\n'
-                         'account required pam_unix.so\n' % DIR)
+    for m in ('pam_cloison_totp', 'pam_cloison_passphrase'):
+        sh('install', '-o', 'root', '-g', 'wheel', '-m', '0444',
+           '%s/%s/%s.so' % (H, m, m), '%s/%s.so' % (DIR, m))
+    # Même pile que cloison_authd/cloison-api.pam.
+    stack('optional %s/pam_cloison_passphrase.so' % DIR,
+          'required pam_unix.so no_warn use_first_pass',
+          'required %s/pam_cloison_totp.so' % DIR)
     a_secret, a_codes = enroll('ztalice')
     b_secret, _ = enroll('ztbob')
     api = pwd.getpwnam('ztauthapi').pw_uid
@@ -129,6 +143,8 @@ try:
     check('phrase fausse, TOTP suivant', ask('ztalice', 'faux', totp(a_secret, time.time() + 30), as_uid=api), 'REFUSE')
     check('phrase juste, code de secours', ask('ztalice', pw['ztalice'], a_codes[0], as_uid=api), 'ACCEPT recovery 9')
     check('même code de secours réutilisé', ask('ztalice', pw['ztalice'], a_codes[0], as_uid=api), 'REFUSE')
+    check('phrase B29 avec espaces, code de secours', ask('ztalice', alice_grouped, a_codes[2], as_uid=api),
+          'ACCEPT recovery 8')
     before = failures('ztbob')
     check('hors groupe (identifiants justes)', ask('ztbob', pw['ztbob'], totp(b_secret), as_uid=api), 'REFUSE')
     check('hors groupe : second facteur intact', failures('ztbob') == before, True)
@@ -138,6 +154,27 @@ try:
     for _ in range(5):
         ask('ztalice', pw['ztalice'], '000000', as_uid=api)
     check('après 5 codes faux : verrouillé', ask('ztalice', pw['ztalice'], a_codes[1], as_uid=api), 'LOCKED')
+
+    # Phrase seule (pile sans second facteur, relue à chaque pam_start) : le refus ne
+    # peut venir que de pam_unix. Le code envoyé n'est demandé par aucun module.
+    stack('optional %s/pam_cloison_passphrase.so' % DIR, 'required pam_unix.so no_warn use_first_pass')
+    other, other_grouped = b29()
+    forms = {
+        'avec espaces': (alice_grouped, 'ACCEPT totp'),
+        'sans espaces': (pw['ztalice'], 'ACCEPT totp'),
+        'fausse, avec espaces': (other_grouped, 'REFUSE'),
+        'fausse, sans espaces': (other, 'REFUSE'),
+        'double espace': (alice_grouped.replace(' ', '  ', 1), 'REFUSE'),
+        'majuscules': (alice_grouped.upper(), 'REFUSE'),
+        'espace en fin': (alice_grouped + ' ', 'REFUSE'),
+        'groupes de 6 puis 4': (alice_grouped[:5] + alice_grouped[6] + ' ' + alice_grouped[7:], 'REFUSE'),
+    }
+    for name, (typed, want) in forms.items():
+        check('phrase seule, ' + name, ask('ztalice', typed, '000000', as_uid=api), want)
+    # Sans le module, la forme groupée est refusée : c'est bien lui qui retire les espaces.
+    stack('required pam_unix.so no_warn')
+    check('sans le module, avec espaces', ask('ztalice', alice_grouped, '000000', as_uid=api), 'REFUSE')
+    check('sans le module, sans espaces', ask('ztalice', pw['ztalice'], '000000', as_uid=api), 'ACCEPT totp')
 finally:
     if d:
         d.terminate()
@@ -150,7 +187,7 @@ finally:
             except FileNotFoundError:
                 pass
     subprocess.run(['pw', 'groupdel', 'cloison-admin'], capture_output=True)
-    for f in (PAM, SOCK, DIR + '/pam_cloison_totp.so'):
+    for f in (PAM, SOCK, DIR + '/pam_cloison_totp.so', DIR + '/pam_cloison_passphrase.so'):
         try:
             os.remove(f)
         except FileNotFoundError:
