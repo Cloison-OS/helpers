@@ -4,7 +4,7 @@
  * cloison-totp : enrôlement TOTP d'un compte local et codes de secours
  * (ADR-0018, ADR-0026, ADR-0029).
  *
- *   cloison-totp enroll [-a sha256|sha512] [-d 6|8] <utilisateur>
+ *   cloison-totp enroll [-q] [-a sha256|sha512] [-d 6|8] <utilisateur>
  *   cloison-totp recovery <utilisateur>   nouveau jeu de codes de secours
  *   cloison-totp status <utilisateur>
  *   cloison-totp unlock <utilisateur>
@@ -14,6 +14,13 @@
  * activée seulement après saisie d'un premier code valide. Les codes de
  * secours sont générés à l'activation, affichés une seule fois, et seule leur
  * empreinte Argon2id est conservée.
+ *
+ * -q : la graine est d'abord affichée en QR code texte (demi-blocs Unicode,
+ * 23 lignes pour une URI courante), seule à l'écran d'une console 80 × 24 ;
+ * Entrée affiche ensuite la graine en base32 et demande le premier code.
+ *
+ * Journal (LOG_AUTH, format event=… clé=valeur) : enrôlement, codes refusés,
+ * abandon, nouveau jeu de codes de secours, retrait. Jamais de graine ni de code.
  */
 #include <sys/stat.h>
 
@@ -24,9 +31,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <syslog.h>
 #include <time.h>
 #include <unistd.h>
 
+#include "qr.h"
 #include "totp.h"
 
 static const char *dir = TOTP_DIR_DEFAULT;
@@ -35,7 +44,7 @@ static void
 usage(void)
 {
 	fprintf(stderr,
-	    "usage: cloison-totp enroll [-a sha256|sha512] [-d 6|8] utilisateur\n"
+	    "usage: cloison-totp enroll [-q] [-a sha256|sha512] [-d 6|8] utilisateur\n"
 	    "       cloison-totp recovery|status|unlock|remove utilisateur\n");
 	exit(2);
 }
@@ -77,6 +86,63 @@ new_recovery_codes(const char *user)
 		printf("  %2zu.  %s\n", i + 1, shown[i]);
 	printf("\nTout jeu précédent est invalidé.\n");
 	explicit_bzero(shown, sizeof(shown));
+	syslog(LOG_NOTICE, "event=totp.recovery.renewed user=%s count=%d", user,
+	    RECOVERY_COUNT);
+}
+
+/*
+ * QR code de l'URI otpauth:// : libellé et secret comme l'URI affichée, sans les
+ * paramètres par défaut (6 chiffres, 30 s) pour tenir en version 6, soit 23 lignes
+ * avec la marge : le code reste entier sur une console 80 × 24. Le secret base32
+ * (majuscules et chiffres) passe en segment alphanumérique, plus compact. Si le
+ * nom d'hôte est long, le paramètre issuer est retiré (le libellé « CloisonOS: »
+ * porte déjà l'émetteur). Tampons effacés après l'affichage.
+ */
+static void
+show_qr(const char *user, const char *host, const char *b32,
+    const struct totp_seed *seed)
+{
+	char prefix[600], suffix[128], line[16];
+	struct qr_segment seg[3];
+	struct qr q;
+	int n, issuer;
+
+	n = snprintf(prefix, sizeof(prefix), "otpauth://totp/CloisonOS:%s@%s?secret=",
+	    user, host);
+	if (n < 0 || n >= (int)sizeof(prefix))
+		goto unavailable;
+	seg[0] = (struct qr_segment){ QR_MODE_BYTE, prefix, (size_t)n };
+	seg[1] = (struct qr_segment){ QR_MODE_ALNUM, b32, strlen(b32) };
+	if (!qr_alnum_ok(b32, strlen(b32)))
+		seg[1].mode = QR_MODE_BYTE;
+	for (issuer = 1; issuer >= 0; issuer--) {
+		if (seed->digits != 6 || seed->period != 30)
+			n = snprintf(suffix, sizeof(suffix),
+			    "%s&algorithm=%s&digits=%u&period=%u",
+			    issuer ? "&issuer=CloisonOS" : "", totp_alg_name(seed->alg),
+			    seed->digits, seed->period);
+		else
+			n = snprintf(suffix, sizeof(suffix), "%s&algorithm=%s",
+			    issuer ? "&issuer=CloisonOS" : "", totp_alg_name(seed->alg));
+		seg[2] = (struct qr_segment){ QR_MODE_BYTE, suffix, (size_t)n };
+		if (qr_encode(seg, 3, QR_ECC_L, &q) == 0 && q.version <= 6)
+			break;
+		explicit_bzero(&q, sizeof(q));
+		q.version = 0;
+	}
+	if (q.version == 0 && qr_encode(seg, 3, QR_ECC_L, &q) != 0)
+		goto unavailable;
+	qr_print(stdout, &q, 2);
+	explicit_bzero(&q, sizeof(q));
+	explicit_bzero(prefix, sizeof(prefix));
+	printf("Graine TOTP de %s : scanner, puis Entrée (base32 ensuite) ", user);
+	fflush(stdout);
+	if (fgets(line, sizeof(line), stdin) == NULL)
+		printf("\n");
+	explicit_bzero(line, sizeof(line));
+	return;
+unavailable:
+	printf("QR code indisponible (URI trop longue) : graine en base32 ci-dessous.\n\n");
 }
 
 static int
@@ -87,15 +153,18 @@ cmd_enroll(int argc, char *argv[])
 	char b32[TOTP_B32_MAX], host[256], code[32], pend[PATH_MAX], act[PATH_MAX];
 	const char *user;
 	uint64_t matched;
-	int ch, tries;
+	int ch, tries, qr = 0;
 
 	memset(&seed, 0, sizeof(seed));
 	seed.alg = TOTP_SHA256;
 	seed.digits = 6;
 	seed.period = 30;
 	optind = 2;
-	while ((ch = getopt(argc, argv, "a:d:")) != -1) {
+	while ((ch = getopt(argc, argv, "a:d:q")) != -1) {
 		switch (ch) {
+		case 'q':
+			qr = 1;
+			break;
 		case 'a':
 			if (totp_alg_parse(optarg, &seed.alg) != 0)
 				errx(1, "algorithme refusé : %s (sha256, sha512)", optarg);
@@ -123,6 +192,8 @@ cmd_enroll(int argc, char *argv[])
 	if (gethostname(host, sizeof(host)) != 0)
 		strlcpy(host, "cloisonos", sizeof(host));
 
+	if (qr)
+		show_qr(user, host, b32, &seed);
 	printf("Graine TOTP de %s, affichée une seule fois :\n\n", user);
 	printf("  Secret      : %s\n", b32);
 	printf("  Algorithme  : %s, %u chiffres, %u s\n\n", totp_alg_name(seed.alg),
@@ -148,15 +219,22 @@ cmd_enroll(int argc, char *argv[])
 			if (rename(pend, act) != 0 ||
 			    totp_state_save(dir, user, &st) != 0)
 				err(1, "activation");
+			syslog(LOG_NOTICE, "event=totp.enrolled user=%s alg=%s",
+			    user, totp_alg_name(seed.alg));
 			explicit_bzero(&seed, sizeof(seed));
+			explicit_bzero(code, sizeof(code));
 			printf("TOTP activé pour %s.\n\n", user);
 			new_recovery_codes(user);
 			return (0);
 		}
+		syslog(LOG_WARNING, "event=totp.enroll.code_rejected user=%s attempt=%d",
+		    user, tries + 1);
 		printf("Code invalide.\n");
 	}
+	explicit_bzero(code, sizeof(code));
 	unlink(pend);
 	explicit_bzero(&seed, sizeof(seed));
+	syslog(LOG_WARNING, "event=totp.enroll.abandoned user=%s", user);
 	errx(1, "enrôlement abandonné, graine détruite");
 }
 
@@ -209,6 +287,7 @@ cmd_unlock(const char *user)
 	st.since = 0;
 	if (totp_state_save(dir, user, &st) != 0)
 		err(1, "état");
+	syslog(LOG_NOTICE, "event=totp.unlocked user=%s", user);
 	printf("%s : compteur d'échecs remis à zéro\n", user);
 	return (0);
 }
@@ -226,6 +305,7 @@ cmd_remove(const char *user)
 		if (unlink(p) != 0 && errno != ENOENT)
 			err(1, "%s", p);
 	}
+	syslog(LOG_NOTICE, "event=totp.removed user=%s", user);
 	printf("%s : TOTP retiré\n", user);
 	return (0);
 }
@@ -240,6 +320,7 @@ main(int argc, char *argv[])
 	if (geteuid() != 0)
 		errx(1, "réservé à root");
 	umask(077);
+	openlog("cloison-totp", LOG_PID, LOG_AUTH);
 	if (stat(dir, &sb) != 0 || !S_ISDIR(sb.st_mode) || sb.st_uid != 0 ||
 	    (sb.st_mode & 077) != 0)
 		errx(1, "%s doit exister, appartenir à root, mode 0700", dir);
