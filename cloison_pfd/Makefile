@@ -8,9 +8,10 @@ LDFLAGS+=	-Wl,-z,relro -Wl,-z,now -s
 
 all: cloison-pfd test_pfd
 
-cloison-pfd: cloison-pfd.c pfd_proto.c pfd_proto.h
-	${CC} ${CFLAGS} -fPIE -pie ${LDFLAGS} -o ${.TARGET} cloison-pfd.c \
-	    pfd_proto.c
+SRCS=		cloison-pfd.c pfd_jail.c pfd_proto.c pfd_states.c
+
+cloison-pfd: ${SRCS} pfd_jail.h pfd_proto.h pfd_states.h
+	${CC} ${CFLAGS} -fPIE -pie ${LDFLAGS} -o ${.TARGET} ${SRCS} -ljail
 
 test_pfd: test_pfd.c pfd_proto.c pfd_proto.h
 	${CC} ${CFLAGS} ${LDFLAGS} -o ${.TARGET} test_pfd.c pfd_proto.c

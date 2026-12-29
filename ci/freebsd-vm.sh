@@ -91,5 +91,5 @@ git ls-files -z | xargs -0 tar -cf - | $SSH 'mkdir src && tar -C src -xf -'
 $SSH 'cd src && sh ci/check.sh'
 echo "== cloison_authd : test fonctionnel (PAM, TOTP, codes de secours, groupe)"
 $SSH 'cd src && doas python3 -I cloison_authd/test_functional.py "$PWD"'
-echo "== cloison_pfd : test fonctionnel (pf chargé sans filtrage, ancres de test)"
+echo "== cloison_pfd : test fonctionnel (jail VNET de test, avec son pf)"
 $SSH 'cd src && doas sh cloison_pfd/test_functional.sh "$PWD"'

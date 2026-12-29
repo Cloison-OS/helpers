@@ -14,25 +14,26 @@
  *   deux appels de pfctl ne se chevauchent donc jamais.
  * - Seules les ancres, tables et règles du générateur sont admises, reconnues
  *   mot à mot ; pfctl ne reçoit que des lignes reconnues.
- * - Aucun shell : /sbin/pfctl est lancé par execve, avec des arguments fixes,
- *   un environnement vide, et son entrée sur un descripteur anonyme.
+ * - Le démon tourne dans l'hôte ; chaque requête agit dans le pf de la jail de
+ *   l'Enclave visée (voir pfd_jail.h), jamais dans celui de l'hôte.
+ * - Aucun shell : le /sbin/pfctl de la jail est lancé par execve, avec des
+ *   arguments fixes, un environnement vide, et son entrée sur un descripteur
+ *   anonyme.
+ * - Le démon tient lui-même le délai d'une requête, et tue l'enfant qui le dépasse.
  * - pfctl écrit ses comptes rendus sur sa sortie d'erreur même en cas de succès :
  *   seul son code de sortie décide, le message ne sert qu'au journal.
  * - Reste au premier plan : supervision par daemon(8) et le script rc.
  */
 #include <sys/types.h>
-#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
-#include <sys/wait.h>
 
 #include <err.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
-#include <poll.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
@@ -42,13 +43,15 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "pfd_jail.h"
 #include "pfd_proto.h"
+#include "pfd_states.h"
 
-#define PFCTL		"/sbin/pfctl"
 #define SOCKET_DEFAULT	"/var/run/cloison/pfd.sock"
 #define READ_TIMEOUT	5	/* secondes, une lecture de la requête */
 #define REQUEST_TIMEOUT	10	/* secondes, la requête entière */
-#define PFCTL_TIMEOUT	20	/* secondes, durée d'un appel de pfctl */
+#define APPLY_TIMEOUT	15	/* secondes, tous les appels d'une requête */
+#define RULES_MAX	(256 * 1024)	/* jeu principal relu par CLASS */
 #define ERRMSG_MAX	160
 
 static void
@@ -59,120 +62,48 @@ usage(void)
 	exit(2);
 }
 
-/*
- * Lit les deux sorties de pfctl jusqu'à leur fermeture, sans jamais le bloquer :
- * la sortie standard va dans out (chaîne, tronquée à outsz ; perdue si out est
- * NULL), la première ligne de la sortie d'erreur dans msg, réduite à l'ASCII
- * imprimable.
- */
-static void
-drain(int outfd, int errfd, char *out, size_t outsz, char *msg, size_t msgsz)
-{
-	struct pollfd pfd[2] = {
-		{ .fd = outfd, .events = POLLIN }, { .fd = errfd, .events = POLLIN }
-	};
-	char buf[512];
-	size_t olen = 0, mlen = 0, i;
-	ssize_t n;
-	int k, eol = 0;
+/* Jail où la requête en cours agit, et échéance commune à tous ses appels. */
+static struct {
+	const char	*name;
+	int		 jid;
+	struct timespec	 deadline;
+} target;
 
-	while (pfd[0].fd >= 0 || pfd[1].fd >= 0) {
-		if (poll(pfd, 2, -1) < 0) {
-			if (errno == EINTR)
-				continue;
-			break;
-		}
-		for (k = 0; k < 2; k++) {
-			if (pfd[k].fd < 0 || pfd[k].revents == 0)
-				continue;
-			n = read(pfd[k].fd, buf, sizeof(buf));
-			if (n < 0 && errno == EINTR)
-				continue;
-			if (n <= 0) {
-				pfd[k].fd = -1;		/* poll ignore les négatifs */
-				continue;
-			}
-			for (i = 0; i < (size_t)n; i++) {
-				if (k == 0) {
-					if (out != NULL && olen + 1 < outsz)
-						out[olen++] = buf[i];
-				} else if (buf[i] == '\n')
-					eol = 1;
-				else if (!eol && mlen + 1 < msgsz)
-					msg[mlen++] = buf[i] >= 0x20 &&
-					    buf[i] < 0x7f ? buf[i] : '?';
-			}
-		}
-	}
-	if (out != NULL)
-		out[olen] = '\0';
-	msg[mlen] = '\0';
+/*
+ * Désigne la jail de l'Enclave et arme le délai. Retourne 0 si la jail n'existe
+ * pas : rien n'est alors exécuté, et le pf de l'hôte n'est jamais un repli.
+ */
+static int
+aim(unsigned int enclave)
+{
+	target.name = enclave == PFD_ENCLAVE_EDGE ? "edge" : NULL;
+	target.jid = target.name != NULL ? pfd_jail_id(target.name) : -1;
+	(void)clock_gettime(CLOCK_MONOTONIC, &target.deadline);
+	target.deadline.tv_sec += APPLY_TIMEOUT;
+	return (target.jid > 0);
 }
 
 /*
- * Lance pfctl avec argv ; in (inlen octets) devient son entrée standard, sur un
- * descripteur anonyme en mémoire. Sa sortie standard est rendue dans out si out
- * n'est pas NULL. Retourne le code de sortie de pfctl, ou -1.
+ * Lance dans la jail un pfctl aux arguments args ; in (inlen octets), s'il n'est pas
+ * NULL, est son entrée standard. Sa réponse va dans out si out n'est pas NULL ; elle
+ * n'est lue que sans entrée. Retourne son code de sortie, ou un code PFD_E…
  */
 static int
-run_pfctl(char *const argv[], const char *in, size_t inlen, char *out,
+run_pfctl(const char *const args[], const char *in, size_t inlen, char *out,
     size_t outsz, char *msg, size_t msgsz)
 {
-	static char *const envp[] = { NULL };
-	int infd, outp[2], errp[2], status;
-	pid_t pid;
+	struct pfd_job j = {
+		.jid = target.jid, .deadline = target.deadline, .args = args,
+		.in = in, .inlen = inlen, .out = out, .outsz = outsz
+	};
+	int rc = pfd_jail_run(&j);
 
-	msg[0] = '\0';
-	if (out != NULL)
-		out[0] = '\0';
-	if ((infd = shm_open(SHM_ANON, O_RDWR | O_CLOEXEC, 0600)) < 0)
-		return (-1);
-	if (inlen > 0 && (ftruncate(infd, (off_t)inlen) != 0 ||
-	    pwrite(infd, in, inlen, 0) != (ssize_t)inlen)) {
-		(void)close(infd);
-		return (-1);
+	if (rc == 0 && out != NULL && j.outlen + 1 >= outsz) {
+		strlcpy(j.msg, "reponse trop longue", sizeof(j.msg));
+		rc = PFD_ESYS;
 	}
-	if (pipe2(outp, O_CLOEXEC) != 0) {
-		(void)close(infd);
-		return (-1);
-	}
-	if (pipe2(errp, O_CLOEXEC) != 0) {
-		(void)close(infd);
-		(void)close(outp[0]);
-		(void)close(outp[1]);
-		return (-1);
-	}
-	pid = fork();
-	if (pid == 0) {
-		if (dup2(infd, STDIN_FILENO) < 0 ||
-		    dup2(outp[1], STDOUT_FILENO) < 0 ||
-		    dup2(errp[1], STDERR_FILENO) < 0)
-			_exit(126);
-		closefrom(STDERR_FILENO + 1);
-		(void)alarm(PFCTL_TIMEOUT);	/* conservé à travers execve */
-		(void)execve(PFCTL, argv, envp);
-		_exit(127);
-	}
-	(void)close(infd);
-	(void)close(outp[1]);
-	(void)close(errp[1]);
-	if (pid < 0) {
-		(void)close(outp[0]);
-		(void)close(errp[0]);
-		return (-1);
-	}
-	drain(outp[0], errp[0], out, outsz, msg, msgsz);
-	(void)close(outp[0]);
-	(void)close(errp[0]);
-	while (waitpid(pid, &status, 0) < 0)
-		if (errno != EINTR)
-			return (-1);
-	if (!WIFEXITED(status)) {
-		if (msg[0] == '\0')
-			strlcpy(msg, "pfctl interrompu", msgsz);
-		return (-1);
-	}
-	return (WEXITSTATUS(status));
+	strlcpy(msg, j.msg, msgsz);
+	return (rc);
 }
 
 /* Lance pfctl avec six arguments au plus (NULL pour finir), sans entrée. */
@@ -181,15 +112,9 @@ pfctl_out(char *out, size_t outsz, char *msg, size_t msgsz, const char *a1,
     const char *a2, const char *a3, const char *a4, const char *a5,
     const char *a6)
 {
-	char *argv[8];
-	const char *const in[] = { a1, a2, a3, a4, a5, a6 };
-	int i, n = 0;
+	const char *const args[] = { a1, a2, a3, a4, a5, a6, NULL };
 
-	argv[n++] = __DECONST(char *, "pfctl");
-	for (i = 0; i < 6 && in[i] != NULL; i++)
-		argv[n++] = __DECONST(char *, in[i]);
-	argv[n] = NULL;
-	return (run_pfctl(argv, NULL, 0, out, outsz, msg, msgsz));
+	return (run_pfctl(args, NULL, 0, out, outsz, msg, msgsz));
 }
 
 #define pfctl(msg, msgsz, ...)	pfctl_out(NULL, 0, (msg), (msgsz), __VA_ARGS__)
@@ -206,10 +131,16 @@ drop_stale_tables(const struct pfd_req *rq)
 	char list[2048], msg[ERRMSG_MAX];
 	char *p = list, *name;
 	size_t len;
+	int rc;
 
-	if (pfctl_out(list, sizeof(list), msg, sizeof(msg), "-a", rq->anchor,
-	    "-sT", NULL, NULL, NULL) != 0)
+	rc = pfctl_out(list, sizeof(list), msg, sizeof(msg), "-a", rq->anchor,
+	    "-sT", NULL, NULL, NULL);
+	if (rc != 0) {
+		if (rc < 0)
+			syslog(LOG_WARNING, "LOAD %s : tables non relues : %s",
+			    rq->anchor, msg);
 		return;
+	}
 	while ((name = strsep(&p, "\n")) != NULL) {
 		len = strlen(name);
 		if ((!pfd_table_ok(name, len, "tun_") &&
@@ -242,11 +173,65 @@ flush(const char *anchor, char *msg, size_t msgsz)
 	    (rc = pfctl(msg, msgsz, "-a", anchor, "-F", "nat", NULL, NULL)) != 0)
 		return (rc);
 	/* « -sT » échoue si l'ancre n'existe plus : il n'y a alors plus de table. */
-	if (pfctl(ignored, sizeof(ignored), "-a", anchor, "-sT", NULL, NULL, NULL) != 0)
-		return (0);
-	if ((rc = pfctl(msg, msgsz, "-a", anchor, "-F", "Tables", NULL, NULL)) != 0 &&
-	    pfctl(ignored, sizeof(ignored), "-a", anchor, "-sT", NULL, NULL, NULL) != 0)
+	if ((rc = pfctl(msg, msgsz, "-a", anchor, "-sT", NULL, NULL, NULL)) != 0)
+		return (rc < 0 ? rc : 0);
+	if ((rc = pfctl(msg, msgsz, "-a", anchor, "-F", "Tables", NULL, NULL)) > 0 &&
+	    pfctl(ignored, sizeof(ignored), "-a", anchor, "-sT", NULL, NULL, NULL) > 0)
 		rc = 0;		/* supprimée entre-temps par la purge de pf */
+	return (rc);
+}
+
+/*
+ * Remplace le contenu d'une classe d'adresses, puis coupe les états entrants qu'elle
+ * refuse désormais. Une classe que le jeu principal n'applique pas, ou pas à sa
+ * place, est refusée avant tout changement (*why) : répondre OK serait faux, et la
+ * coupure s'appuie sur cette place. Rejouer la requête est sans effet de bord : un
+ * échec entre les deux temps se rattrape ainsi. Retourne 0, ou le code de l'échec.
+ */
+static int
+set_class(const struct pfd_req *rq, unsigned long *killed, const char **why,
+    char *msg, size_t msgsz)
+{
+	static char rules[RULES_MAX];
+	const char *const replace[] = {
+		"-t", rq->table, "-T", "replace", "-f", "-", NULL
+	};
+	const struct pfd_cut cut = { rq->iface, rq->table };
+	char count[16];
+	struct pfd_job j = {
+		.jid = target.jid, .deadline = target.deadline,
+		.fn = pfd_states_cut, .arg = &cut,
+		.out = count, .outsz = sizeof(count)
+	};
+	int rc;
+
+	*why = "class-not-in-rules";
+	if ((rc = pfctl_out(rules, sizeof(rules), msg, msgsz, "-s", "nat", NULL,
+	    NULL, NULL, NULL)) != 0)
+		return (rc);
+	if (!pfd_single_rdr_anchor(rules))
+		return (0);
+	if ((rc = pfctl_out(rules, sizeof(rules), msg, msgsz, "-s", "rules", NULL,
+	    NULL, NULL, NULL)) != 0)
+		return (rc);
+	if (!pfd_class_placed(rules, rq->iface, rq->label))
+		return (0);
+	/* pfctl créerait la table si elle manquait. */
+	rc = pfctl(msg, msgsz, "-t", rq->table, "-T", "show", NULL, NULL);
+	if (rc < 0)
+		return (rc);
+	if (rc != 0) {
+		*why = "no-such-table";
+		return (0);
+	}
+	*why = NULL;
+	if ((rc = run_pfctl(replace, rq->input, rq->input_len, NULL, 0, msg,
+	    msgsz)) != 0 || rq->nprefix == 0)
+		return (rc);
+	rc = pfd_jail_run(&j);
+	strlcpy(msg, j.msg, msgsz);
+	if (rc == 0)
+		*killed = strtoul(count, NULL, 10);
 	return (rc);
 }
 
@@ -255,14 +240,21 @@ static void
 apply(struct pfd_req *rq, char *out, size_t outsz)
 {
 	static const char *const names[] = {
-		"CHECK", "LOAD", "FLUSH", "REPLACE", "EXPIRE", "LIMIT"
+		"CHECK", "LOAD", "FLUSH", "REPLACE", "EXPIRE", "LIMIT",
+		"CLASS"
 	};
 	char msg[ERRMSG_MAX];
-	char *argv[10];
+	const char *argv[10], *why = NULL;
+	unsigned long cut = 0;
 	int n = 0, rc;
 
-#define ARG(s)	(argv[n++] = __DECONST(char *, (s)))
-	ARG("pfctl");
+	if (!aim(rq->enclave)) {
+		syslog(LOG_ERR, "%s : jail %s absente", names[rq->verb],
+		    target.name);
+		strlcpy(out, "ERROR no-jail\n", outsz);
+		return;
+	}
+#define ARG(s)	(argv[n++] = (s))
 	switch (rq->verb) {
 	case PFD_CHECK:
 		ARG("-n");
@@ -277,8 +269,11 @@ apply(struct pfd_req *rq, char *out, size_t outsz)
 		 * pfctl créerait la table si elle manquait : on n'alimente que
 		 * l'alias d'une ancre déjà chargée.
 		 */
-		if (pfctl(msg, sizeof(msg), "-a", rq->anchor, "-t", rq->table,
-		    "-T", "show") != 0) {
+		rc = pfctl(msg, sizeof(msg), "-a", rq->anchor, "-t", rq->table,
+		    "-T", "show");
+		if (rc < 0)
+			goto failed;
+		if (rc != 0) {
 			syslog(LOG_WARNING, "REPLACE %s %s refusé : table absente",
 			    rq->anchor, rq->table);
 			strlcpy(out, "REFUSE no-such-table\n", outsz);
@@ -291,6 +286,18 @@ apply(struct pfd_req *rq, char *out, size_t outsz)
 		ARG("-a"); ARG(rq->anchor); ARG("-t"); ARG(rq->table);
 		ARG("-T"); ARG("expire"); ARG(rq->number);
 		break;
+	case PFD_CLASS:
+		if ((rc = set_class(rq, &cut, &why, msg, sizeof(msg))) != 0)
+			goto failed;
+		if (why != NULL) {
+			syslog(LOG_WARNING, "CLASS %s refusé : %s", rq->table, why);
+			snprintf(out, outsz, "REFUSE %s\n", why);
+			return;
+		}
+		syslog(LOG_NOTICE, "CLASS %s : %d préfixes, %lu états coupés",
+		    rq->table, rq->nprefix, cut);
+		strlcpy(out, "OK\n", outsz);
+		return;
 	case PFD_LIMIT:
 		/* Options seules (-O), fusionnées (-m) : rien d'autre n'est touché. */
 		ARG("-m"); ARG("-O"); ARG("-f"); ARG("-");
@@ -299,7 +306,9 @@ apply(struct pfd_req *rq, char *out, size_t outsz)
 #undef ARG
 	argv[n] = NULL;
 
-	if (rq->verb == PFD_FLUSH)
+	if (rq->verb == PFD_EXPIRE)
+		rc = run_pfctl(argv, NULL, 0, NULL, 0, msg, sizeof(msg));
+	else if (rq->verb == PFD_FLUSH)
 		rc = flush(rq->anchor, msg, sizeof(msg));
 	else
 		rc = run_pfctl(argv, rq->input, rq->input_len, NULL, 0, msg,
@@ -318,9 +327,16 @@ apply(struct pfd_req *rq, char *out, size_t outsz)
 			    rq->table);
 		return;
 	}
-	syslog(LOG_ERR, "%s %s : pfctl a échoué (%d) : %s", names[rq->verb],
-	    rq->verb == PFD_LIMIT ? "anchors" : rq->anchor, rc, msg);
-	snprintf(out, outsz, "ERROR pfctl %d %s\n", rc, msg);
+failed:
+	syslog(LOG_ERR, "%s %s : échec dans la jail %s (%d) : %s", names[rq->verb],
+	    rq->verb == PFD_LIMIT ? "anchors" : rq->verb == PFD_CLASS ?
+	    rq->table : rq->anchor, target.name, rc, msg);
+	if (rc == PFD_ETIME)
+		strlcpy(out, "ERROR timeout\n", outsz);
+	else if (rc == PFD_EJAIL)
+		strlcpy(out, "ERROR no-jail\n", outsz);
+	else
+		snprintf(out, outsz, "ERROR pfctl %d %s\n", rc, msg);
 }
 
 /*
