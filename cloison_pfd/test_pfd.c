@@ -487,9 +487,10 @@ test_class(void)
 #undef P
 	/* Bornes : nombre de préfixes, taille du corps. */
 	len = strlcpy(big, "CLASS 2 wan0 PRIVATE\n", sizeof(big));
-	for (i = 0; i < 6000; i++)
-		len += (size_t)snprintf(big + len, sizeof(big) - len, "%zx::/16\n",
-		    i + 1);
+	for (i = 0; i < 6000; i++) {
+		snprintf(args, sizeof(args), "%zx::/16\n", i + 1);
+		len += strlcpy(big + len, args, sizeof(big) - len);
+	}
 	expect("6000 préfixes", parse(big), 0);
 	len = strlcpy(big, "CLASS 2 wan0 PRIVATE\n", sizeof(big));
 	for (i = 0; i <= PFD_CLASS_MAX; i++)
