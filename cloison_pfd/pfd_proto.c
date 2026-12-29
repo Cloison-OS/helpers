@@ -37,30 +37,36 @@ struct ctx {
  *   %r  débit nombre/secondes             %4  adresse IPv4 (sonde)
  * Une source « any » porte toujours ses limites (mode ANY) ; le sortant ne va
  * que vers l'alias.
+ *
+ * Chaque règle pass finit par la marque ENCLAVE : le filtrage Ethernet de
+ * l'Enclave ne laisse sortir que les paquets marqués par une règle pass. Une règle
+ * pass sans marque est refusée. La redirection n'est jamais un « rdr pass », qui
+ * ouvrirait sans passer par le filtrage, donc sans les classes d'adresses.
  */
-#define ANY_UDP	" keep state (source-track rule, max-src-states %n) max-pkt-rate %r"
+#define TAG	" tag ENCLAVE"
+#define ANY_UDP	" keep state (source-track rule, max-src-states %n) max-pkt-rate %r" TAG
 #define ANY_TCP	" keep state (source-track rule, max-src-states %n, " \
 		"max-src-conn %n, max-src-conn-rate %r, overload %O flush global) " \
-		"max-pkt-rate %r"
+		"max-pkt-rate %r" TAG
 
 static const char *const tunnel_models[] = {
 	"rdr %f proto tcp from %s to %a port %p -> %a port 4500",
 	"block in log quick from %O",
-	"pass in quick %f proto esp from %T to %a keep state",
-	"pass in quick %f proto udp from %T to %a port { 500 4500 } keep state",
-	"pass in quick %f proto tcp from %T to %a port 4500 flags S/SA keep state",
+	"pass in quick %f proto esp from %T to %a keep state" TAG,
+	"pass in quick %f proto udp from %T to %a port { 500 4500 } keep state" TAG,
+	"pass in quick %f proto tcp from %T to %a port 4500 flags S/SA keep state" TAG,
 	"pass in quick %f proto esp from %A to %a" ANY_UDP,
 	"pass in quick %f proto udp from %A to %a port { 500 4500 }" ANY_UDP,
 	"pass in quick %f proto tcp from %A to %a port 4500 flags S/SA" ANY_TCP,
-	"pass out quick %f proto esp from %a to %T keep state",
-	"pass out quick %f proto udp from %a to %T port { 500 4500 } keep state",
-	"pass out quick %f proto tcp from %a to %T port 4500 flags S/SA keep state",
+	"pass out quick %f proto esp from %a to %T keep state" TAG,
+	"pass out quick %f proto udp from %a to %T port { 500 4500 } keep state" TAG,
+	"pass out quick %f proto tcp from %a to %T port 4500 flags S/SA keep state" TAG,
 	NULL
 };
 
 static const char *const probe_models[] = {
 	"pass in quick inet proto icmp from %A to %4 icmp-type echoreq keep state "
-	    "max-pkt-rate %r",
+	    "max-pkt-rate %r" TAG,
 	NULL
 };
 

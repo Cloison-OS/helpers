@@ -73,7 +73,8 @@ rule(const char *decl, const char *text)
 
 #define ALIAS	"table <tun_a> persist { 192.0.2.0/28 }\n"
 #define OVL	"table <ovl_a> persist\n"
-#define ST1	" (source-track rule, max-src-states 32) max-pkt-rate 1000/1"
+#define TAG	" tag ENCLAVE"
+#define ST1	" (source-track rule, max-src-states 32) max-pkt-rate 1000/1" TAG
 
 static void
 test_reference(const char *dir)
@@ -158,57 +159,74 @@ static void
 test_rules(void)
 {
 	expect("entrant depuis l'alias", rule(ALIAS,
-	    "pass in quick inet proto esp from <tun_a> to " L " keep state"), 0);
+	    "pass in quick inet proto esp from <tun_a> to " L " keep state" TAG), 0);
 	expect("sortant vers l'alias", rule(ALIAS,
-	    "pass out quick inet proto udp from " L " to <tun_a> port { 500 4500 } keep state"), 0);
+	    "pass out quick inet proto udp from " L " to <tun_a> port { 500 4500 } keep state" TAG), 0);
 	expect("ANY avec ses limites", rule("",
 	    "pass in quick inet proto esp from any to " L " keep state" ST1), 0);
 	expect("Port Forward", rule(ALIAS,
 	    "rdr inet proto tcp from <tun_a> to " L " port 443 -> " L " port 4500\n"
-	    "pass in quick inet proto tcp from <tun_a> to " L " port 4500 flags S/SA keep state"), 0);
+	    "pass in quick inet proto tcp from <tun_a> to " L " port 4500 flags S/SA keep state" TAG), 0);
 
 	/* Ce que le générateur n'écrit jamais. */
 	expect("pass all", rule("", "pass all"), -1);
 	expect("pass in quick", rule("", "pass in quick"), -1);
 	expect("ANY sans limites", rule("",
-	    "pass in quick inet proto esp from any to " L " keep state"), -1);
+	    "pass in quick inet proto esp from any to " L " keep state" TAG), -1);
 	expect("any alors qu'un alias est déclaré", rule(ALIAS,
 	    "pass in quick inet proto esp from any to " L " keep state" ST1), -1);
-	expect("sortant vers any", rule("",
-	    "pass out quick inet proto esp from " L " to any keep state"), -1);
-	expect("alias non déclaré", rule("",
+	expect("règle pass sans marque", rule(ALIAS,
 	    "pass in quick inet proto esp from <tun_a> to " L " keep state"), -1);
+	expect("règle sortante sans marque", rule(ALIAS,
+	    "pass out quick inet proto esp from " L " to <tun_a> keep state"), -1);
+	expect("ANY sans marque", rule("",
+	    "pass in quick inet proto esp from any to " L " keep state"
+	    " (source-track rule, max-src-states 32) max-pkt-rate 1000/1"), -1);
+	expect("autre marque", rule(ALIAS,
+	    "pass in quick inet proto esp from <tun_a> to " L " keep state tag AUTRE"), -1);
+	expect("marque ailleurs qu'à la fin", rule(ALIAS,
+	    "pass in quick inet proto esp from <tun_a> to " L " tag ENCLAVE keep state"), -1);
+	expect("rdr pass", rule(ALIAS,
+	    "rdr pass inet proto tcp from <tun_a> to " L " port 443 -> " L " port 4500"), -1);
+	expect("rdr pass avec marque", rule(ALIAS,
+	    "rdr pass inet proto tcp from <tun_a> to " L " port 443 tag ENCLAVE -> " L " port 4500"), -1);
+	expect("rdr avec marque", rule(ALIAS,
+	    "rdr inet proto tcp from <tun_a> to " L " port 443 tag ENCLAVE -> " L " port 4500"), -1);
+	expect("sortant vers any", rule("",
+	    "pass out quick inet proto esp from " L " to any keep state" TAG), -1);
+	expect("alias non déclaré", rule("",
+	    "pass in quick inet proto esp from <tun_a> to " L " keep state" TAG), -1);
 	expect("alias d'un autre tunnel", rule(ALIAS,
-	    "pass in quick inet proto esp from <tun_b> to " L " keep state"), -1);
+	    "pass in quick inet proto esp from <tun_b> to " L " keep state" TAG), -1);
 	expect("autre protocole", rule(ALIAS,
-	    "pass in quick inet proto tcp from <tun_a> to " L " port 22 flags S/SA keep state"), -1);
+	    "pass in quick inet proto tcp from <tun_a> to " L " port 22 flags S/SA keep state" TAG), -1);
 	expect("autre port", rule(ALIAS,
-	    "pass in quick inet proto udp from <tun_a> to " L " port { 500 53 } keep state"), -1);
+	    "pass in quick inet proto udp from <tun_a> to " L " port { 500 53 } keep state" TAG), -1);
 	expect("famille et adresse discordantes", rule(ALIAS,
-	    "pass in quick inet6 proto esp from <tun_a> to " L " keep state"), -1);
+	    "pass in quick inet6 proto esp from <tun_a> to " L " keep state" TAG), -1);
 	expect("alias IPv4 et terminaison IPv6", rule(ALIAS,
-	    "pass in quick inet6 proto esp from <tun_a> to 2001:db8::1 keep state"), -1);
+	    "pass in quick inet6 proto esp from <tun_a> to 2001:db8::1 keep state" TAG), -1);
 	expect("deux adresses de terminaison", rule(ALIAS,
-	    "pass in quick inet proto esp from <tun_a> to " L " keep state\n"
-	    "pass in quick inet proto udp from <tun_a> to 198.51.100.2 port { 500 4500 } keep state"), -1);
+	    "pass in quick inet proto esp from <tun_a> to " L " keep state" TAG "\n"
+	    "pass in quick inet proto udp from <tun_a> to 198.51.100.2 port { 500 4500 } keep state" TAG), -1);
 	expect("adresse non canonique", rule(ALIAS,
-	    "pass in quick inet proto esp from <tun_a> to 198.51.100.01 keep state"), -1);
+	    "pass in quick inet proto esp from <tun_a> to 198.51.100.01 keep state" TAG), -1);
 	expect("nom d'hôte", rule(ALIAS,
-	    "pass in quick inet proto esp from <tun_a> to exemple.test keep state"), -1);
+	    "pass in quick inet proto esp from <tun_a> to exemple.test keep state" TAG), -1);
 	expect("interface", rule(ALIAS,
-	    "pass in quick inet proto esp from <tun_a> to (em0) keep state"), -1);
+	    "pass in quick inet proto esp from <tun_a> to (em0) keep state" TAG), -1);
 	expect("macro", rule(ALIAS,
-	    "pass in quick inet proto esp from <tun_a> to $x keep state"), -1);
+	    "pass in quick inet proto esp from <tun_a> to $x keep state" TAG), -1);
 	expect("suite de ligne", rule(ALIAS,
-	    "pass in quick inet proto esp from <tun_a> to " L " keep state \\"), -1);
+	    "pass in quick inet proto esp from <tun_a> to " L " keep state tag ENCLAVE \\"), -1);
 	expect("deux espaces", rule(ALIAS,
-	    "pass in quick inet proto esp from <tun_a> to " L "  keep state"), -1);
+	    "pass in quick inet proto esp from <tun_a> to " L "  keep state" TAG), -1);
 	expect("espace finale", rule(ALIAS,
-	    "pass in quick inet proto esp from <tun_a> to " L " keep state "), -1);
+	    "pass in quick inet proto esp from <tun_a> to " L " keep state tag ENCLAVE "), -1);
 	expect("tabulation", rule(ALIAS,
-	    "pass in quick inet proto esp from <tun_a> to " L "\tkeep state"), -1);
+	    "pass in quick inet proto esp from <tun_a> to " L "\tkeep state" TAG), -1);
 	expect("mot de plus", rule(ALIAS,
-	    "pass in quick inet proto esp from <tun_a> to " L " keep state no-sync"), -1);
+	    "pass in quick inet proto esp from <tun_a> to " L " keep state tag ENCLAVE no-sync"), -1);
 	expect("Port Forward vers un autre port", rule(ALIAS,
 	    "rdr inet proto tcp from <tun_a> to " L " port 443 -> " L " port 22"), -1);
 	expect("Port Forward vers une autre adresse", rule(ALIAS,
@@ -217,19 +235,19 @@ test_rules(void)
 	    "rdr inet proto tcp from <tun_a> to " L " port 4500 -> " L " port 4500"), -1);
 	expect("limite nulle", rule("",
 	    "pass in quick inet proto esp from any to " L " keep state"
-	    " (source-track rule, max-src-states 0) max-pkt-rate 1000/1"), -1);
+	    " (source-track rule, max-src-states 0) max-pkt-rate 1000/1" TAG), -1);
 	expect("limite démesurée", rule("",
 	    "pass in quick inet proto esp from any to " L " keep state"
-	    " (source-track rule, max-src-states 32) max-pkt-rate 10000000/1"), -1);
+	    " (source-track rule, max-src-states 32) max-pkt-rate 10000000/1" TAG), -1);
 	expect("overload non déclarée", rule("", "block in log quick from <ovl_a>"), -1);
 	expect("overload déclarée", rule(OVL, "block in log quick from <ovl_a>\n"
 	    "pass in quick inet proto tcp from any to " L " port 4500 flags S/SA keep state"
 	    " (source-track rule, max-src-states 32, max-src-conn 8, max-src-conn-rate 20/60,"
-	    " overload <ovl_a> flush global) max-pkt-rate 1000/1"), 0);
+	    " overload <ovl_a> flush global) max-pkt-rate 1000/1" TAG), 0);
 	expect("overload vers une autre table", rule(OVL,
 	    "pass in quick inet proto tcp from any to " L " port 4500 flags S/SA keep state"
 	    " (source-track rule, max-src-states 32, max-src-conn 8, max-src-conn-rate 20/60,"
-	    " overload <ovl_b> flush global) max-pkt-rate 1000/1"), -1);
+	    " overload <ovl_b> flush global) max-pkt-rate 1000/1" TAG), -1);
 	expect("ancre imbriquée", rule("", "anchor \"x\""), -1);
 	expect("option", rule("", "set skip on lo0"), -1);
 	expect("inclusion", rule("", "include \"/etc/pf.conf\""), -1);
@@ -238,39 +256,39 @@ test_rules(void)
 	/* Tables. */
 	expect("table sans règle", parse("LOAD " TUN "\n" ALIAS), -1);
 	expect("table depuis un fichier", rule("table <tun_a> persist file \"/etc/passwd\"\n",
-	    "pass in quick inet proto esp from <tun_a> to " L " keep state"), -1);
+	    "pass in quick inet proto esp from <tun_a> to " L " keep state" TAG), -1);
 	expect("table vide", rule("table <tun_a> persist { }\n",
-	    "pass in quick inet proto esp from <tun_a> to " L " keep state"), -1);
+	    "pass in quick inet proto esp from <tun_a> to " L " keep state" TAG), -1);
 	expect("table sans préfixe /n", rule("table <tun_a> persist { 192.0.2.1 }\n",
-	    "pass in quick inet proto esp from <tun_a> to " L " keep state"), -1);
+	    "pass in quick inet proto esp from <tun_a> to " L " keep state" TAG), -1);
 	expect("route par défaut dans la table", rule("table <tun_a> persist { 0.0.0.0/0 }\n",
-	    "pass in quick inet proto esp from <tun_a> to " L " keep state"), -1);
+	    "pass in quick inet proto esp from <tun_a> to " L " keep state" TAG), -1);
 	expect("table négative", rule("table <tun_a> persist { !192.0.2.0/28 }\n",
-	    "pass in quick inet proto esp from <tun_a> to " L " keep state"), -1);
+	    "pass in quick inet proto esp from <tun_a> to " L " keep state" TAG), -1);
 	expect("table de familles mêlées", rule("table <tun_a> persist { 192.0.2.0/28 2001:db8::/32 }\n",
-	    "pass in quick inet proto esp from <tun_a> to " L " keep state"), -1);
+	    "pass in quick inet proto esp from <tun_a> to " L " keep state" TAG), -1);
 	expect("deux alias", rule(ALIAS "table <tun_b> persist { 192.0.2.0/28 }\n",
-	    "pass in quick inet proto esp from <tun_a> to " L " keep state"), -1);
+	    "pass in quick inet proto esp from <tun_a> to " L " keep state" TAG), -1);
 	expect("table après une règle", rule(ALIAS,
-	    "pass in quick inet proto esp from <tun_a> to " L " keep state\n" OVL), -1);
+	    "pass in quick inet proto esp from <tun_a> to " L " keep state" TAG "\n" OVL), -1);
 	expect("table d'un autre nom", rule("table <bruteforce> persist\n",
 	    "pass in quick inet proto esp from any to " L " keep state" ST1), -1);
 	expect("IPv6 en majuscules", rule("table <tun_a> persist { 2001:DB8::/32 }\n",
-	    "pass in quick inet6 proto esp from <tun_a> to 2001:db8::1 keep state"), -1);
+	    "pass in quick inet6 proto esp from <tun_a> to 2001:db8::1 keep state" TAG), -1);
 	expect("IPv4 logée dans IPv6", rule("table <tun_a> persist { ::ffff:192.0.2.1/128 }\n",
-	    "pass in quick inet6 proto esp from <tun_a> to 2001:db8::1 keep state"), -1);
+	    "pass in quick inet6 proto esp from <tun_a> to 2001:db8::1 keep state" TAG), -1);
 
 	/* Lignes. */
 	expect("dernière ligne sans fin de ligne", parse("LOAD " TUN "\n" ALIAS
-	    "pass in quick inet proto esp from <tun_a> to " L " keep state"), -1);
+	    "pass in quick inet proto esp from <tun_a> to " L " keep state" TAG), -1);
 	expect("ligne vide", rule(ALIAS, ""), -1);
 	expect("commentaire avec octet de contrôle", rule("# a\x01" "b\n" ALIAS,
-	    "pass in quick inet proto esp from <tun_a> to " L " keep state"), -1);
+	    "pass in quick inet proto esp from <tun_a> to " L " keep state" TAG), -1);
 	expect("commentaire UTF-8", rule("# r\xc3\xa8gles\n" ALIAS,
-	    "pass in quick inet proto esp from <tun_a> to " L " keep state"), 0);
+	    "pass in quick inet proto esp from <tun_a> to " L " keep state" TAG), 0);
 	expect("commentaire à suite de ligne : non transmis",
 	    rule("# x \\\n" ALIAS,
-	    "pass in quick inet proto esp from <tun_a> to " L " keep state"), 0);
+	    "pass in quick inet proto esp from <tun_a> to " L " keep state" TAG), 0);
 	expect("aucun commentaire transmis", strchr(rq.input, '#') == NULL, 1);
 }
 
@@ -283,9 +301,9 @@ test_too_many(void)
 	strlcpy(buf, "LOAD " TUN "\n" ALIAS, sizeof(buf));
 	for (i = 0; i < PFD_RULES_MAX; i++)
 		strlcat(buf, "pass in quick inet proto esp from <tun_a> to " L
-		    " keep state\n", sizeof(buf));
+		    " keep state" TAG "\n", sizeof(buf));
 	expect("16 règles", parse(buf), 0);
-	strlcat(buf, "pass in quick inet proto esp from <tun_a> to " L " keep state\n",
+	strlcat(buf, "pass in quick inet proto esp from <tun_a> to " L " keep state" TAG "\n",
 	    sizeof(buf));
 	expect("17 règles", parse(buf), -1);
 }
