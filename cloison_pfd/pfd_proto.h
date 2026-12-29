@@ -19,6 +19,9 @@
  * REFUSE : la requête sort de ce que produit le générateur (internal/tunnelrules
  * du dépôt cloisonos, ADR-0034) ; rien n'a été exécuté. ERROR : pfctl a échoué.
  *
+ * L'identifiant d'Enclave, dans l'ancre, désigne la jail où la requête
+ * agit ; seule edge est servie. LIMIT n'en porte pas et vise edge.
+ *
  * Le helper ne fait pas confiance à l'API : il n'admet que les ancres, les tables
  * et les règles du générateur, reconnues mot à mot. Tout le reste est refusé.
  */
@@ -39,6 +42,7 @@
 #define PFD_EXPIRE_MAX		604800	/* 7 jours */
 #define PFD_ANCHORS_MIN		512	/* défaut de pf */
 #define PFD_ANCHORS_MAX		16384
+#define PFD_ENCLAVE_EDGE	2	/* seule Enclave servie (ADR-0025, ADR-0034) */
 
 enum pfd_verb {
 	PFD_CHECK, PFD_LOAD, PFD_FLUSH, PFD_REPLACE, PFD_EXPIRE, PFD_LIMIT
@@ -54,6 +58,7 @@ struct pfd_req {
 	enum pfd_verb	 verb;
 	enum pfd_kind	 kind;
 	char		 anchor[PFD_ANCHOR_MAX + 1];
+	unsigned int	 enclave;	/* identifiant numérique */
 	char		 table[PFD_TABLE_MAX + 1];
 	char		 number[8];	/* secondes ou limite, forme décimale */
 	/* CHECK, LOAD : tables déclarées par les règles (vides si absentes). */

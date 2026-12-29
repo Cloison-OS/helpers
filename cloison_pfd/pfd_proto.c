@@ -14,6 +14,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "pfd_proto.h"
@@ -386,6 +387,17 @@ pfd_anchor_ok(const char *s, size_t len, enum pfd_kind *kind)
 	return (anchor_id(&p, end) && p == end);
 }
 
+/* Note l'Enclave visée ; retourne 0 si elle n'est pas servie. */
+static int
+enclave_ok(struct pfd_req *r, unsigned int id, const char **why)
+{
+	r->enclave = id;
+	if (id == PFD_ENCLAVE_EDGE)
+		return (1);
+	*why = "enclave-not-served";
+	return (0);
+}
+
 /* Ligne de commentaire : ignorée, jamais transmise à pfctl. */
 static int
 comment_ok(const char *line, size_t len)
@@ -562,6 +574,7 @@ pfd_parse(const char *buf, size_t len, struct pfd_req *r, const char **why)
 			return (-1);
 		r->input_len = (size_t)snprintf(r->input, sizeof(r->input),
 		    "set limit anchors %s\n", r->number);
+		r->enclave = PFD_ENCLAVE_EDGE;
 		return (0);
 	}
 
@@ -570,6 +583,9 @@ pfd_parse(const char *buf, size_t len, struct pfd_req *r, const char **why)
 		return (-1);
 	}
 	memcpy(r->anchor, w[1], wl[1]);
+	if (!enclave_ok(r, (unsigned int)strtoul(r->anchor +
+	    strlen("cloison/enclaves/"), NULL, 10), why))
+		return (-1);
 
 	switch (r->verb) {
 	case PFD_CHECK:

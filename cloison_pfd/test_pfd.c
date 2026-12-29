@@ -313,6 +313,8 @@ test_too_many(void)
 	expect("17 règles", parse(buf), -1);
 }
 
+static int	refused_for(const char *);
+
 static void
 test_verbs(void)
 {
@@ -325,6 +327,12 @@ test_verbs(void)
 	expect("FLUSH de tout", parse("FLUSH cloison\n"), -1);
 	expect("FLUSH par motif", parse("FLUSH cloison/enclaves/2/tunnels/*\n"), -1);
 	expect("FLUSH de l'Enclave", parse("FLUSH cloison/enclaves/2\n"), -1);
+	expect("ancre de mgmt", parse("FLUSH cloison/enclaves/1/tunnels/41\n") == -1 &&
+	    refused_for("enclave-not-served"), 1);
+	expect("ancre d'une Enclave inconnue",
+	    parse("LOAD cloison/enclaves/4294967295/tunnels/41\n" ALIAS
+	    "pass in quick inet proto esp from <tun_a> to " L " keep state" TAG "\n") == -1 &&
+	    refused_for("enclave-not-served"), 1);
 	expect("deux ancres", parse("FLUSH " TUN " " TUN "\n"), -1);
 
 	expect("REPLACE", parse("REPLACE " TUN " tun_a\n192.0.2.0/28\n203.0.113.10/32\n"), 0);
@@ -367,6 +375,12 @@ test_verbs(void)
 	expect("en-tête trop long", parse(big), -1);
 	memcpy(big, "LOAD " TUN "\n", strlen("LOAD " TUN "\n"));
 	expect("requête trop longue", parse(big), -1);
+}
+
+static int
+refused_for(const char *reason)
+{
+	return (why != NULL && strcmp(why, reason) == 0);
 }
 
 /* Octets quelconques : l'analyse ne doit ni déborder ni admettre du bruit. */
