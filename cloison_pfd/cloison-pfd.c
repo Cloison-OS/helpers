@@ -45,11 +45,13 @@
 
 #include "pfd_jail.h"
 #include "pfd_proto.h"
+#include "pfd_states.h"
 
 #define SOCKET_DEFAULT	"/var/run/cloison/pfd.sock"
 #define READ_TIMEOUT	5	/* secondes, une lecture de la requête */
 #define REQUEST_TIMEOUT	10	/* secondes, la requête entière */
 #define APPLY_TIMEOUT	15	/* secondes, tous les appels d'une requête */
+#define RULES_MAX	(256 * 1024)	/* jeu principal relu par CLASS */
 #define ERRMSG_MAX	160
 
 static void
@@ -179,15 +181,71 @@ flush(const char *anchor, char *msg, size_t msgsz)
 	return (rc);
 }
 
+/*
+ * Remplace le contenu d'une classe d'adresses, puis coupe les états entrants qu'elle
+ * refuse désormais. Une classe que le jeu principal n'applique pas, ou pas à sa
+ * place, est refusée avant tout changement (*why) : répondre OK serait faux, et la
+ * coupure s'appuie sur cette place. Rejouer la requête est sans effet de bord : un
+ * échec entre les deux temps se rattrape ainsi. Retourne 0, ou le code de l'échec.
+ */
+static int
+set_class(const struct pfd_req *rq, unsigned long *killed, const char **why,
+    char *msg, size_t msgsz)
+{
+	static char rules[RULES_MAX];
+	const char *const replace[] = {
+		"-t", rq->table, "-T", "replace", "-f", "-", NULL
+	};
+	const struct pfd_cut cut = { rq->iface, rq->table };
+	char count[16];
+	struct pfd_job j = {
+		.jid = target.jid, .deadline = target.deadline,
+		.fn = pfd_states_cut, .arg = &cut,
+		.out = count, .outsz = sizeof(count)
+	};
+	int rc;
+
+	*why = "class-not-in-rules";
+	if ((rc = pfctl_out(rules, sizeof(rules), msg, msgsz, "-s", "nat", NULL,
+	    NULL, NULL, NULL)) != 0)
+		return (rc);
+	if (!pfd_single_rdr_anchor(rules))
+		return (0);
+	if ((rc = pfctl_out(rules, sizeof(rules), msg, msgsz, "-s", "rules", NULL,
+	    NULL, NULL, NULL)) != 0)
+		return (rc);
+	if (!pfd_class_placed(rules, rq->iface, rq->label))
+		return (0);
+	/* pfctl créerait la table si elle manquait. */
+	rc = pfctl(msg, msgsz, "-t", rq->table, "-T", "show", NULL, NULL);
+	if (rc < 0)
+		return (rc);
+	if (rc != 0) {
+		*why = "no-such-table";
+		return (0);
+	}
+	*why = NULL;
+	if ((rc = run_pfctl(replace, rq->input, rq->input_len, NULL, 0, msg,
+	    msgsz)) != 0 || rq->nprefix == 0)
+		return (rc);
+	rc = pfd_jail_run(&j);
+	strlcpy(msg, j.msg, msgsz);
+	if (rc == 0)
+		*killed = strtoul(count, NULL, 10);
+	return (rc);
+}
+
 /* Exécute une requête admise ; écrit la réponse dans out. */
 static void
 apply(struct pfd_req *rq, char *out, size_t outsz)
 {
 	static const char *const names[] = {
-		"CHECK", "LOAD", "FLUSH", "REPLACE", "EXPIRE", "LIMIT"
+		"CHECK", "LOAD", "FLUSH", "REPLACE", "EXPIRE", "LIMIT",
+		"CLASS"
 	};
 	char msg[ERRMSG_MAX];
-	const char *argv[10];
+	const char *argv[10], *why = NULL;
+	unsigned long cut = 0;
 	int n = 0, rc;
 
 	if (!aim(rq->enclave)) {
@@ -228,6 +286,18 @@ apply(struct pfd_req *rq, char *out, size_t outsz)
 		ARG("-a"); ARG(rq->anchor); ARG("-t"); ARG(rq->table);
 		ARG("-T"); ARG("expire"); ARG(rq->number);
 		break;
+	case PFD_CLASS:
+		if ((rc = set_class(rq, &cut, &why, msg, sizeof(msg))) != 0)
+			goto failed;
+		if (why != NULL) {
+			syslog(LOG_WARNING, "CLASS %s refusé : %s", rq->table, why);
+			snprintf(out, outsz, "REFUSE %s\n", why);
+			return;
+		}
+		syslog(LOG_NOTICE, "CLASS %s : %d préfixes, %lu états coupés",
+		    rq->table, rq->nprefix, cut);
+		strlcpy(out, "OK\n", outsz);
+		return;
 	case PFD_LIMIT:
 		/* Options seules (-O), fusionnées (-m) : rien d'autre n'est touché. */
 		ARG("-m"); ARG("-O"); ARG("-f"); ARG("-");
@@ -259,7 +329,8 @@ apply(struct pfd_req *rq, char *out, size_t outsz)
 	}
 failed:
 	syslog(LOG_ERR, "%s %s : échec dans la jail %s (%d) : %s", names[rq->verb],
-	    rq->verb == PFD_LIMIT ? "anchors" : rq->anchor, target.name, rc, msg);
+	    rq->verb == PFD_LIMIT ? "anchors" : rq->verb == PFD_CLASS ?
+	    rq->table : rq->anchor, target.name, rc, msg);
 	if (rc == PFD_ETIME)
 		strlcpy(out, "ERROR timeout\n", outsz);
 	else if (rc == PFD_EJAIL)
