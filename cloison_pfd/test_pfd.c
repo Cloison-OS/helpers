@@ -74,6 +74,7 @@ rule(const char *decl, const char *text)
 #define ALIAS	"table <tun_a> persist { 192.0.2.0/28 }\n"
 #define OVL	"table <ovl_a> persist\n"
 #define TAG	" tag ENCLAVE"
+#define BOUND	"set state-policy if-bound\n"
 #define ST1	" (source-track rule, max-src-states 32) max-pkt-rate 1000/1" TAG
 
 static void
@@ -85,7 +86,8 @@ test_reference(const char *dir)
 	expect("udp-site : verbe", rq.verb, PFD_LOAD);
 	expect("udp-site : commentaires retirés", strchr(rq.input, '#') == NULL, 1);
 	expect("udp-site : alias transmis",
-	    strncmp(rq.input, "table <tun_paris_lyon> persist { ", 33), 0);
+	    strncmp(rq.input, BOUND "table <tun_paris_lyon> persist { ",
+	    strlen(BOUND) + 33), 0);
 	expect("udp-nomade-any", parse_file("CHECK " TUN "\n", dir, "udp-nomade-any.pf"), 0);
 	expect("tcp-nomade-any-443", parse_file("LOAD " TUN "\n", dir, "tcp-nomade-any-443.pf"), 0);
 	expect("tcp-site-v6", parse_file("LOAD " TUN "\n", dir, "tcp-site-v6.pf"), 0);
@@ -250,6 +252,9 @@ test_rules(void)
 	    " overload <ovl_b> flush global) max-pkt-rate 1000/1" TAG), -1);
 	expect("ancre imbriquée", rule("", "anchor \"x\""), -1);
 	expect("option", rule("", "set skip on lo0"), -1);
+	expect("option écrite par le démon seul",
+	    rule("set state-policy if-bound\n" ALIAS,
+	    "pass in quick inet proto esp from <tun_a> to " L " keep state" TAG), -1);
 	expect("inclusion", rule("", "include \"/etc/pf.conf\""), -1);
 	expect("chargement d'ancre", rule("", "load anchor x from \"/etc/pf.conf\""), -1);
 
@@ -375,7 +380,7 @@ test_noise(const char *dir)
 
 	(void)parse_file("LOAD " TUN "\n", dir, "tcp-nomade-any-443.pf");
 	len = strlcpy(ref, "LOAD " TUN "\n", sizeof(ref));
-	len += strlcpy(ref + len, rq.input, sizeof(ref) - len);
+	len += strlcpy(ref + len, rq.input + strlen(BOUND), sizeof(ref) - len);
 	for (round = 0; round < 200000; round++) {
 		memcpy(buf, ref, len);
 		for (i = 0; i < 1 + (size_t)(rand_r(&seed) % 3); i++) {

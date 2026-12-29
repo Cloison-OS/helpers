@@ -43,6 +43,7 @@ struct ctx {
  * pass sans marque est refusée. La redirection n'est jamais un « rdr pass », qui
  * ouvrirait sans passer par le filtrage, donc sans les classes d'adresses.
  */
+#define IF_BOUND "set state-policy if-bound"
 #define TAG	" tag ENCLAVE"
 #define ANY_UDP	" keep state (source-track rule, max-src-states %n) max-pkt-rate %r" TAG
 #define ANY_TCP	" keep state (source-track rule, max-src-states %n, " \
@@ -421,6 +422,11 @@ rules(const char *body, size_t len, struct pfd_req *r, const char **why)
 	int i;
 
 	memset(&c, 0, sizeof(c));
+	/*
+	 * États liés à leur interface, comme ceux du jeu principal : son option ne
+	 * vaut pas pour une ancre chargée à part (relevé sur FreeBSD 15.2).
+	 */
+	(void)emit(r, IF_BOUND, strlen(IF_BOUND));
 	while (p < end) {
 		nl = memchr(p, '\n', (size_t)(end - p));
 		if (nl == NULL) {
