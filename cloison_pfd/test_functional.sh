@@ -216,6 +216,17 @@ check "CLASS d'une autre Enclave" "$(ask "CLASS 1 wan0 PRIVATE" "$DIR/private")"
 printf '10.0.0.0/8\n!10.0.0.0/8\n' > "$DIR/neg"
 check "CLASS : entrée niée" "$(ask "CLASS 2 wan0 PRIVATE" "$DIR/neg")" "REFUSE bad-prefix"
 
+# Jeu principal rechargé sans arrêt : une lecture tronquée ne fait pas refuser CLASS.
+( while :; do pf -f "$DIR/main.pf"; done ) & loader=$!
+bg="$bg $loader"
+refused=0
+for i in $(jot 200); do
+	[ "$(ask "CLASS 2 wan0 PRIVATE" "$DIR/private")" = OK ] || refused=$((refused + 1))
+done
+kill $loader; wait $loader 2>/dev/null
+check "CLASS pendant des rechargements : refus" "$refused" 0
+check "LIMIT, après les rechargements" "$(ask "LIMIT anchors 2048")" "OK"
+
 # Le délai est tenu par le démon, même si root de la jail suspend pfctl.
 jexec edge sh -c 'while :; do pkill -STOP -x pfctl; done' & stopper=$!
 bg="$bg $stopper"

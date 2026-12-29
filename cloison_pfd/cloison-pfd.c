@@ -52,6 +52,8 @@
 #define REQUEST_TIMEOUT	10	/* secondes, la requête entière */
 #define APPLY_TIMEOUT	15	/* secondes, tous les appels d'une requête */
 #define RULES_MAX	(256 * 1024)	/* jeu principal relu par CLASS */
+#define RULES_READS	10		/* lectures du jeu avant de refuser CLASS */
+#define RULES_PAUSE	50000		/* microsecondes entre deux lectures */
 #define ERRMSG_MAX	160
 
 static void
@@ -182,6 +184,34 @@ flush(const char *anchor, char *msg, size_t msgsz)
 }
 
 /*
+ * Le jeu principal applique-t-il la classe, à sa place ? 1, 0, ou le code de l'échec
+ * dans *rc. Un jeu rechargé pendant sa lecture est rendu tronqué par pfctl, qui sort
+ * pourtant en 0 : une classe absente est donc relue avant d'être refusée.
+ */
+static int
+class_ready(const struct pfd_req *rq, int *rc, char *msg, size_t msgsz)
+{
+	static char rules[RULES_MAX];
+	int i;
+
+	for (i = 0; i < RULES_READS; i++) {
+		if (i > 0)
+			(void)usleep(RULES_PAUSE);
+		if ((*rc = pfctl_out(rules, sizeof(rules), msg, msgsz, "-s", "nat",
+		    NULL, NULL, NULL, NULL)) != 0)
+			return (0);
+		if (!pfd_single_rdr_anchor(rules))
+			continue;
+		if ((*rc = pfctl_out(rules, sizeof(rules), msg, msgsz, "-s", "rules",
+		    NULL, NULL, NULL, NULL)) != 0)
+			return (0);
+		if (pfd_class_placed(rules, rq->iface, rq->label))
+			return (1);
+	}
+	return (0);
+}
+
+/*
  * Remplace le contenu d'une classe d'adresses, puis coupe les états entrants qu'elle
  * refuse désormais. Une classe que le jeu principal n'applique pas, ou pas à sa
  * place, est refusée avant tout changement (*why) : répondre OK serait faux, et la
@@ -192,7 +222,6 @@ static int
 set_class(const struct pfd_req *rq, unsigned long *killed, const char **why,
     char *msg, size_t msgsz)
 {
-	static char rules[RULES_MAX];
 	const char *const replace[] = {
 		"-t", rq->table, "-T", "replace", "-f", "-", NULL
 	};
@@ -206,16 +235,8 @@ set_class(const struct pfd_req *rq, unsigned long *killed, const char **why,
 	int rc;
 
 	*why = "class-not-in-rules";
-	if ((rc = pfctl_out(rules, sizeof(rules), msg, msgsz, "-s", "nat", NULL,
-	    NULL, NULL, NULL)) != 0)
+	if (!class_ready(rq, &rc, msg, msgsz))
 		return (rc);
-	if (!pfd_single_rdr_anchor(rules))
-		return (0);
-	if ((rc = pfctl_out(rules, sizeof(rules), msg, msgsz, "-s", "rules", NULL,
-	    NULL, NULL, NULL)) != 0)
-		return (rc);
-	if (!pfd_class_placed(rules, rq->iface, rq->label))
-		return (0);
 	/* pfctl créerait la table si elle manquait. */
 	rc = pfctl(msg, msgsz, "-t", rq->table, "-T", "show", NULL, NULL);
 	if (rc < 0)
