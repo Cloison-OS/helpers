@@ -42,7 +42,8 @@ ask() {
 	    su -m "$API" -c "nc -N -U $SOCK" 2>/dev/null
 }
 
-pf() { jexec edge pfctl "$@" 2>/dev/null; }
+# Marque de l'hôte : exigée si le module mac_cloisonpf est chargé.
+pf() { setaudit -U -a 64001 jexec edge pfctl "$@" 2>/dev/null; }
 rules() { pf -a "$1" -sr | wc -l | tr -d ' '; }
 nat() { pf -a "$1" -sn | wc -l | tr -d ' '; }
 table() { pf -a "$1" -t "$2" -T show | tr -d ' ' | tr '\n' ' '; }

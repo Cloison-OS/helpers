@@ -124,6 +124,9 @@ Un `pfctl` par état prend 4 s pour 1 000.
   (`SHM_ANON`) : aucun fichier, aucun montage.
 - **Non traçable** (`PROC_TRACE_CTL_DISABLE_EXEC`), sans vidage mémoire, dès avant son
   entrée dans la jail.
+- **pf d'une jail piloté par l'hôte seul** : l'enfant porte l'identité d'audit 64001
+  (`setauid`), posée avant son entrée dans la jail, qui ne peut pas la changer. Le module
+  `mac_cloisonpf` l'exige ; sans lui, elle est sans effet.
 - **Délai tenu par le démon**, hors de portée de la jail : 15 s pour toute la requête, au
   bout desquelles l'enfant est tué, même suspendu. Le démon ne sert la requête suivante
   qu'une fois l'enfant disparu. Lecture de la requête : 10 s.
