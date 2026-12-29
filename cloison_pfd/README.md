@@ -100,7 +100,7 @@ procède en deux temps :
    répond `OK` que s'il n'en reste aucun à couper.
 
 Avant tout changement, il vérifie dans le jeu principal chargé ce sur quoi la coupure
-s'appuie ; sinon, `REFUSE class-not-in-rules`. Il relit le jeu deux fois avant de refuser,
+s'appuie ; sinon, `REFUSE class-not-in-rules`. Il lit le jeu dix fois avant de refuser,
 car `pfctl` le rend tronqué, sans erreur, s'il est rechargé pendant la lecture :
 
 - la règle de la classe y est, avec son étiquette `class:<interface>:<CLASSE>` ;

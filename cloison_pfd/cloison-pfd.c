@@ -52,8 +52,8 @@
 #define REQUEST_TIMEOUT	10	/* secondes, la requête entière */
 #define APPLY_TIMEOUT	15	/* secondes, tous les appels d'une requête */
 #define RULES_MAX	(256 * 1024)	/* jeu principal relu par CLASS */
-#define RULES_READS	3		/* lectures du jeu avant de refuser CLASS */
-#define RULES_PAUSE	100000		/* microsecondes entre deux lectures */
+#define RULES_READS	10		/* lectures du jeu avant de refuser CLASS */
+#define RULES_PAUSE	50000		/* microsecondes entre deux lectures */
 #define ERRMSG_MAX	160
 
 static void
