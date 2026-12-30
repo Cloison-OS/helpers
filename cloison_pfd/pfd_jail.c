@@ -20,6 +20,7 @@
 #include <sys/time.h>
 #include <sys/wait.h>
 
+#include <bsm/audit.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <jail.h>
@@ -33,6 +34,8 @@
 #define PFCTL		"/sbin/pfctl"
 #define DEVPF		"/dev/pf"
 #define ARGS_MAX	16
+/* Identité d'audit de ce qui pilote pf dans une jail (mac_cloisonpf). */
+#define PF_AUID		64001
 
 /* Codes de sortie de l'enfant avant pfctl, qui n'emploie que 0, 1 et 2. */
 #define X_SETUP		120
@@ -47,18 +50,21 @@ pfd_jail_id(const char *name)
 
 /*
  * Attache le processus à la jail, sans retour. Une jail sans pile réseau à elle
- * partagerait le pf de l'hôte : elle est refusée.
+ * partagerait le pf de l'hôte : elle est refusée. pf d'une jail est piloté par l'hôte
+ * seul : le processus en porte la marque, que la jail ne peut pas poser.
  */
 static void
 enter(int jid)
 {
 	struct rlimit none = { 0, 0 };
 	int ctl = PROC_TRACE_CTL_DISABLE_EXEC;	/* conservé à travers execve */
+	au_id_t auid = PF_AUID;
 	int vnet = 0;
 	size_t len = sizeof(vnet);
 
 	if (procctl(P_PID, getpid(), PROC_TRACE_CTL, &ctl) != 0 ||
-	    setrlimit(RLIMIT_CORE, &none) != 0 || setsid() < 0)
+	    setrlimit(RLIMIT_CORE, &none) != 0 || setsid() < 0 ||
+	    setauid(&auid) != 0)
 		_exit(X_SETUP);
 	if (jail_attach(jid) != 0 || chdir("/") != 0 ||
 	    sysctlbyname("security.jail.vnet", &vnet, &len, NULL, 0) != 0 ||
