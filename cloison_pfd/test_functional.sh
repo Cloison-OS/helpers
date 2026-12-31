@@ -42,8 +42,10 @@ ask() {
 	    su -m "$API" -c "nc -N -U $SOCK" 2>/dev/null
 }
 
-# Marque de l'hôte : exigée si le module mac_cloisonpf est chargé.
-pf() { setaudit -U -a 64001 jexec edge pfctl "$@" 2>/dev/null; }
+# Identité d'audit de l'hôte : mac_cloisonpf, s'il est chargé, la demande pour changer le
+# réseau d'une jail.
+HOST="setaudit -U -a 64001"
+pf() { $HOST jexec edge pfctl "$@" 2>/dev/null; }
 rules() { pf -a "$1" -sr | wc -l | tr -d ' '; }
 nat() { pf -a "$1" -sn | wc -l | tr -d ' '; }
 table() { pf -a "$1" -t "$2" -T show | tr -d ' ' | tr '\n' ' '; }
@@ -72,9 +74,9 @@ peer=$(ifconfig -l | tr ' ' '\n' | grep '^epair[0-9]*b$' | tail -1)
 ifconfig "$peer" name wan0 >/dev/null && ifconfig wan0 vnet edge || exit 2
 ifconfig "$epair" inet 198.51.100.2/24 up
 ifconfig "$epair" inet 10.9.9.9/32 alias
-ifconfig -j edge lo0 127.0.0.1/8 up
-ifconfig -j edge wan0 inet 198.51.100.1/24 up
-route -j edge -q add default 198.51.100.2
+$HOST ifconfig -j edge lo0 127.0.0.1/8 up
+$HOST ifconfig -j edge wan0 inet 198.51.100.1/24 up
+$HOST route -j edge -q add default 198.51.100.2
 
 # Jeu principal réduit : une règle indispensable dans chaque sens, une classe
 # décochée, une classe cochée, puis les tunnels.
